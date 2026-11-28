@@ -79,6 +79,9 @@ class ActionSampler:
     top_band: float = 0.006  # m, raised points this close to the highest one count as top face
     line_width: float = 0.005  # m, half-width of the band used to find the entry point
     shape: str = "box"  # "box" | "sphere" (env.tasks.TaskSpec.shape)
+    sampling_mode: str = "uniform"  # "uniform" | "log_uniform" | "multi_scale_regimes"
+    # Deprecated compatibility switch. It only overrides the default sampling_mode="uniform".
+    log_uniform_force: bool = False
 
     def __call__(self, clouds, k):
         """clouds (M, N, 3) world (table included) -> actions (M, k, 7) = [p(3), d(2), F, T]."""
@@ -87,6 +90,42 @@ class ActionSampler:
 
         def uniform(lo, hi, *shape):
             return lo + torch.rand(*shape, device=dev) * (hi - lo)
+
+        mode = "log_uniform" if self.log_uniform_force and self.sampling_mode == "uniform" else self.sampling_mode
+        if mode not in ("uniform", "log_uniform", "multi_scale_regimes"):
+            raise ValueError(f"unknown action sampling mode {mode!r}")
+
+        def sample_force_duration():
+            if mode == "log_uniform":
+                if self.force[0] <= 0:
+                    raise ValueError("log-uniform force requires a positive minimum force")
+                force = torch.exp(uniform(math.log(self.force[0]), math.log(self.force[1]), M, k))
+                return force, uniform(*self.duration, M, k)
+            if mode == "uniform":
+                return uniform(*self.force, M, k), uniform(*self.duration, M, k)
+
+            f0, f1 = self.force
+            t0, t1 = self.duration
+            if f0 <= 0 or t0 <= 0 or f1 <= f0 or t1 <= t0:
+                raise ValueError("multi-scale regimes require positive, increasing force and duration bounds")
+            force_mid, duration_mid = math.sqrt(f0 * f1), math.sqrt(t0 * t1)
+            if k >= 4:
+                # Each row contains floor/ceil(K/4) of every regime, then gets an independent shuffle.
+                base = torch.arange(k, device=dev) % 4
+                perm = torch.rand(M, k, device=dev).argsort(dim=1)
+                regime = base[None].expand(M, -1).gather(1, perm)
+            else:
+                regime = torch.randint(4, (M, k), device=dev)
+            high_force, high_duration = regime >= 2, regime % 2 == 1
+            f_lo = torch.where(high_force, force_mid, f0)
+            f_hi = torch.where(high_force, f1, force_mid)
+            t_lo = torch.where(high_duration, duration_mid, t0)
+            t_hi = torch.where(high_duration, t1, duration_mid)
+            # Keep samples strictly inside the global physical bounds, even if rand() returns 0.
+            eps = torch.finfo(torch.float32).eps
+            uf = torch.rand(M, k, device=dev).clamp(eps, 1 - eps)
+            ut = torch.rand(M, k, device=dev).clamp(eps, 1 - eps)
+            return f_lo + uf * (f_hi - f_lo), t_lo + ut * (t_hi - t_lo)
 
         ang = uniform(0, 2 * math.pi, M, k)
         d = torch.stack([torch.cos(ang), torch.sin(ang)], -1)  # (M, k, 2)
@@ -107,13 +146,15 @@ class ActionSampler:
         use_uniform = (torch.rand(M, k, device=dev) < self.uniform_fraction) | ~has_top[:, None]
         p_xy = torch.where(use_uniform[..., None], p_uniform, p_aimed)
 
+        height = uniform(*self.height, M, k)
+        force, duration = sample_force_duration()
         return torch.cat(
             [
                 p_xy,
-                uniform(*self.height, M, k)[..., None],
+                height[..., None],
                 d,
-                uniform(*self.force, M, k)[..., None],
-                uniform(*self.duration, M, k)[..., None],
+                force[..., None],
+                duration[..., None],
             ],
             -1,
         )
@@ -189,6 +230,41 @@ def predict_motion(model, clouds, actions, z, inputs=None):
     return R, t
 
 
+def predict_member_motion(model, clouds, actions, z, inputs=None):
+    """Per-member world-frame motion from an Ensemble.
+
+    Returns the ensemble mean followed by tensors with a leading member dimension:
+    R_mean (B, 3, 3), t_mean (B, 3), R_members (E, B, 3, 3), t_members (E, B, 3).
+    """
+    if not hasattr(model, "predict_members"):
+        raise TypeError("per-member predictions require a dynamics_model.model.Ensemble")
+    x, aux = inputs if inputs is not None else (None, None)
+    if model.input_kind == "points":
+        x = model_input(clouds, actions)
+    _, _, R_f, t_f = model.predict_members(x, action_features(actions), z, act_world=actions, aux=aux)
+    origin, R_a = action_frame(actions)
+    R_a_e = R_a[None]
+    origin_e = origin[None]
+    R = R_a_e @ R_f @ R_a_e.transpose(-1, -2)
+    t = (R_a_e @ t_f[..., None])[..., 0] + origin_e - (R @ origin_e[..., None])[..., 0]
+    return R.mean(0), t.mean(0), R, t
+
+
+def member_cloud_disagreement(clouds, R_members, t_members):
+    """Mean imagined cloud and 3-D ensemble disagreement for candidate pushes.
+
+    ``clouds`` is (C, P, 3), while motions are (E, C, 3, 3)/(E, C, 3). Object points above
+    the table are transformed exactly as in :func:`imagine_next_cloud`; table points stay fixed.
+    Disagreement is the mean squared Euclidean distance from the ensemble-mean cloud, averaged
+    over members and points, and has shape (C,).
+    """
+    moved = clouds[None] @ R_members.transpose(-1, -2) + t_members[:, :, None]
+    member_clouds = torch.where((clouds[..., 2] > TABLE_Z)[None, ..., None], moved, clouds[None])
+    mean_cloud = member_clouds.mean(0)
+    disagreement = (member_clouds - mean_cloud[None]).square().sum(-1).mean(dim=(0, 2))
+    return mean_cloud, disagreement
+
+
 def block_position(clouds, half_size=0.02):
     """Object center estimated from a (real or imagined) cloud, (M, N, 3) -> (M, 3).
 
@@ -217,8 +293,46 @@ def imagine_next_cloud(model, clouds, actions, z, inputs=None):
 
 
 @torch.no_grad()
+def curiosity_action(model, clouds, z, sampler, num_samples=256, chunk=1024, epsilon=0.1):
+    """Select reward-free pushes that maximize ensemble point-cloud disagreement.
+
+    Each environment gets ``num_samples`` candidates. With probability ``epsilon`` it executes
+    a uniformly chosen proposal rather than the maximum-disagreement proposal. ``epsilon >= 1``
+    skips model evaluation and returns one direct sampler draw per environment.
+    """
+    if not hasattr(model, "predict_members"):
+        raise TypeError("curiosity action selection requires an Ensemble")
+    B, N, _ = clouds.shape
+    if epsilon >= 1.0:
+        return sampler(clouds, 1)[:, 0], 0.0
+    K = num_samples
+    candidates = clouds[:, None].expand(B, K, N, 3).reshape(B * K, N, 3)
+    zz = z[:, None].expand(B, K, -1).reshape(B * K, -1)
+    # Sample as (B, K, 7), rather than BK independent K=1 calls, so multi-scale samplers can
+    # guarantee that every environment's candidate set covers all four physical regimes.
+    actions = sampler(clouds, K).reshape(B * K, 7)
+    scores = []
+    for i in range(0, B * K, chunk):
+        c = candidates[i:i + chunk]
+        a = actions[i:i + chunk]
+        _, _, R_members, t_members = predict_member_motion(model, c, a, zz[i:i + chunk])
+        _, disagreement = member_cloud_disagreement(c, R_members, t_members)
+        scores.append(disagreement)
+    actions = actions.reshape(B, K, 7)
+    scores = torch.cat(scores).reshape(B, K)
+    best = scores.argmax(1)
+    if epsilon > 0:
+        explore = torch.rand(B, device=clouds.device) < epsilon
+        random_choice = torch.randint(K, (B,), device=clouds.device)
+        best = torch.where(explore, random_choice, best)
+    rows = torch.arange(B, device=clouds.device)
+    selected_score = scores[rows, best]
+    return actions[rows, best], selected_score.mean().item()
+
+
+@torch.no_grad()
 def random_shooting_mpc(model, clouds, z, goal_xy, sampler, num_samples=256, horizon=1, chunk=1024,
-                        goal_radius=0.1, half_size=0.02, inputs_fn=None):
+                        goal_radius=0.1, half_size=0.02, inputs_fn=None, uncertainty_penalty=0.0):
     """Random-shooting MPC.
 
     For each env, sample num_samples action sequences of length `horizon` (each action sampled
@@ -245,16 +359,30 @@ def random_shooting_mpc(model, clouds, z, goal_xy, sampler, num_samples=256, hor
         return inputs_fn(torch.arange(i, min(i + chunk, B * K), device=clouds.device) // K, acts)
 
     first = None
+    disagreement = None
     for _ in range(horizon):
         acts = torch.cat([sampler(cur[i:i + chunk], 1)[:, 0] for i in range(0, B * K, chunk)])
         if first is None:
             first = acts
-        cur = torch.cat([
-            imagine_next_cloud(model, cur[i:i + chunk], acts[i:i + chunk], zz[i:i + chunk], inputs(i, acts[i:i + chunk]))
-            for i in range(0, B * K, chunk)
-        ])
+        if uncertainty_penalty > 0 and hasattr(model, "predict_members"):
+            next_clouds, disagreements = [], []
+            for i in range(0, B * K, chunk):
+                c, a, zc = cur[i:i + chunk], acts[i:i + chunk], zz[i:i + chunk]
+                _, _, R_members, t_members = predict_member_motion(model, c, a, zc, inputs(i, a))
+                mean_cloud, d = member_cloud_disagreement(c, R_members, t_members)
+                next_clouds.append(mean_cloud)
+                disagreements.append(d)
+            cur = torch.cat(next_clouds)
+            disagreement = torch.cat(disagreements)
+        else:
+            cur = torch.cat([
+                imagine_next_cloud(model, cur[i:i + chunk], acts[i:i + chunk], zz[i:i + chunk], inputs(i, acts[i:i + chunk]))
+                for i in range(0, B * K, chunk)
+            ])
     goal = goal_xy[:, None].expand(B, K, 2).reshape(B * K, 2)
     reward = planning_reward(cur, goal, half_size=half_size, goal_radius=goal_radius).reshape(B, K)
+    if disagreement is not None:
+        reward = reward - uncertainty_penalty * disagreement.reshape(B, K)
     best = reward.argmax(dim=1)
     rows = torch.arange(B, device=clouds.device)
     return first.reshape(B, K, 7)[rows, best], reward[rows, best]

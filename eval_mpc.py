@@ -82,6 +82,34 @@ def random_goals(block_xy, dist_range, gen):
     return torch.stack([g[:, 0].clamp(*[GOAL_LOW[0], GOAL_HIGH[0]]), g[:, 1].clamp(GOAL_LOW[1], GOAL_HIGH[1])], 1)
 
 
+def shifted_goals(block_xy, mode, dist_range, gen):
+    """Held-out goal distributions that remain inside the visible, safe table region."""
+    if mode == "opposite":
+        # Training goals in the environment are along +x; this mode puts them along -x.
+        dist = dist_range[0] + torch.rand(len(block_xy), generator=gen) * (dist_range[1] - dist_range[0])
+        return torch.stack([block_xy[:, 0] - dist, block_xy[:, 1]], 1)
+    if mode == "far":
+        # Sample beyond the standard evaluation range and reject directions that leave the safe box.
+        low = max(float(dist_range[1]) + 0.02, 0.28)
+        high = low + 0.04
+        goals = torch.empty_like(block_xy)
+        corners = torch.tensor([[GOAL_LOW[0], GOAL_LOW[1]], [GOAL_LOW[0], GOAL_HIGH[1]],
+                                [GOAL_HIGH[0], GOAL_LOW[1]], [GOAL_HIGH[0], GOAL_HIGH[1]]])
+        for i, start in enumerate(block_xy):
+            accepted = False
+            for _ in range(200):
+                ang = torch.rand((), generator=gen) * 2 * math.pi
+                dist = low + torch.rand((), generator=gen) * (high - low)
+                g = start + dist * torch.stack([torch.cos(ang), torch.sin(ang)])
+                if GOAL_LOW[0] <= g[0] <= GOAL_HIGH[0] and GOAL_LOW[1] <= g[1] <= GOAL_HIGH[1]:
+                    goals[i], accepted = g, True
+                    break
+            if not accepted:  # deterministic safe fallback: the farthest corner of the goal box
+                goals[i] = corners[(corners - start).norm(dim=1).argmax()]
+        return goals
+    raise ValueError(f"unknown goal shift {mode!r}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", default="runs/ensemble", help="checkpoint file or ensemble directory")
@@ -94,10 +122,14 @@ def main():
     ap.add_argument("--samples", type=int, default=1024, help="candidate pushes per MPC step")
     ap.add_argument("--horizon", type=int, default=1, help="pushes planned ahead")
     ap.add_argument("--goal-dist", type=float, nargs=2, default=None, help="m, start-to-goal distance (default: the task's)")
+    ap.add_argument("--goal-shift", "--goal_shift", dest="goal_shift", choices=["none", "far", "opposite"],
+                    default="none", help="held-out goal distribution; default preserves current behavior")
     ap.add_argument("--task", default=None, help="block | ball (default: read from the checkpoint)")
     ap.add_argument("--success-radius", type=float, default=0.02,
                     help="m, done when the block is this close; also the planner's success radius")
     ap.add_argument("--uniform-fraction", type=float, default=0.1, help="share of MPC candidates placed anywhere")
+    ap.add_argument("--uncertainty-penalty", "--uncertainty_penalty", dest="uncertainty_penalty", type=float,
+                    default=0.0, help="ensemble disagreement penalty applied to candidate reward")
     ap.add_argument("--conditions", nargs="+", default=["mean", "fitted", "fitted_N"])
     ap.add_argument("--video-envs", type=int, default=16, help="envs rendered to video per condition (0 = no video)")
     ap.add_argument("--video-stride", type=int, default=2, help="keep every n-th control step in the video")
@@ -174,9 +206,25 @@ def main():
     idle = torch.tensor([-0.25, 0.35, 0.15, 0.0, 1.0, 0.2, 0.3], device=dev)
     # the same block start and goal for every condition (passed to reset explicitly)
     gen = torch.Generator().manual_seed(args.seed)
-    start_xy = torch.rand(n, 2, generator=gen) * 0.2 - 0.1
-    goal_cpu = random_goals(start_xy, args.goal_dist, gen)
+    if args.goal_shift == "opposite":
+        # Leave enough room on -x for the full requested distance without clipping.
+        x_low = GOAL_LOW[0] + float(args.goal_dist[1])
+        x_high = min(GOAL_HIGH[0] - 0.05, x_low + 0.05)
+        start_xy = torch.rand(n, 2, generator=gen)
+        start_xy[:, 0] = x_low + start_xy[:, 0] * max(x_high - x_low, 0.0)
+        start_xy[:, 1] = start_xy[:, 1] * 0.2 - 0.1
+        goal_cpu = shifted_goals(start_xy, args.goal_shift, args.goal_dist, gen)
+    elif args.goal_shift == "far":
+        start_xy = torch.rand(n, 2, generator=gen) * 0.1 - 0.05
+        goal_cpu = shifted_goals(start_xy, args.goal_shift, args.goal_dist, gen)
+    else:
+        start_xy = torch.rand(n, 2, generator=gen) * 0.2 - 0.1
+        goal_cpu = random_goals(start_xy, args.goal_dist, gen)
     goal = goal_cpu.to(dev)
+    penalty_active = args.uncertainty_penalty > 0 and isinstance(model, Ensemble)
+    print(f"goal mode: {args.goal_shift}; uncertainty penalty: {args.uncertainty_penalty:g}"
+          f"{' (active)' if penalty_active else ' (inactive: single model)' if args.uncertainty_penalty > 0 else ''}",
+          flush=True)
     phys = {k: v.cpu() for k, v in u.block_physics.items()}
     font = _font(10)
     results, curves, pred_errs = {}, {}, {}
@@ -200,7 +248,8 @@ def main():
             inputs_fn = planner_inputs(model, img, cam, task.half_size, dev) if image_based else None
             a, _ = random_shooting_mpc(model, cloud, latents[c], goal, sampler, num_samples=args.samples,
                                        horizon=args.horizon, goal_radius=args.success_radius,
-                                       half_size=task.half_size, inputs_fn=inputs_fn)
+                                       half_size=task.half_size, inputs_fn=inputs_fn,
+                                       uncertainty_penalty=args.uncertainty_penalty)
             with torch.no_grad():  # where the model expects this push to leave the object
                 chosen = inputs_fn(torch.arange(n, device=dev), a) if inputs_fn else None
                 pred_xy = block_position(imagine_next_cloud(model, cloud, a, latents[c], chosen), task.half_size)[:, :2]
@@ -274,7 +323,8 @@ def main():
     if n_vid:
         print("\nvideos: " + ", ".join(str(out.parent / f"mpc_{c}.mp4") for c in args.conditions))
 
-    out.write_text(json.dumps({"args": vars(args), "task": task.name, "checkpoints": files, "start_to_goal_cm": d0.mean().item(),
+    out.write_text(json.dumps({"args": vars(args), "task": task.name, "goal_mode": args.goal_shift,
+                               "checkpoints": files, "start_to_goal_cm": d0.mean().item(),
                                "results": results, "distance_curves_cm": curves}, indent=2))
     print(f"\nsaved {out}  ({(time.time() - t_start) / 60:.1f} min)")
 

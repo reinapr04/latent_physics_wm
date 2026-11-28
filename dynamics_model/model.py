@@ -359,9 +359,21 @@ class Ensemble(nn.Module):
         self.encoder_type = members[0].encoder_type
 
     def forward(self, x, act, z, act_world=None, aux=None):
+        R, t, _, _ = self.predict_members(x, act, z, act_world, aux)
+        return R, t
+
+    def predict_members(self, x, act, z, act_world=None, aux=None):
+        """Return the mean prediction and every member's prediction.
+
+        ``z`` is the concatenation of the members' independent latent vectors. The stacked
+        outputs have shape (E, B, 3, 3) and (E, B, 3), with the member dimension first.
+        ``forward`` deliberately keeps its original two-tensor interface.
+        """
         L = self.latent_dim
         outs = [m(x, act, z[:, k * L:(k + 1) * L], act_world, aux) for k, m in enumerate(self.members)]
-        return torch.stack([R for R, _ in outs]).mean(0), torch.stack([t for _, t in outs]).mean(0)
+        R_members = torch.stack([R for R, _ in outs])
+        t_members = torch.stack([t for _, t in outs])
+        return R_members.mean(0), t_members.mean(0), R_members, t_members
 
 
 def apply_rigid(pts, R, t):
