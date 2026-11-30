@@ -1,5 +1,7 @@
 .venv/
 __pycache__/
+# runs/ is ignored except the trained checkpoints, which are force-added (git add -f):
+#   runs/{block,ball,block_big}/checkpoint.pt and runs/*/ensemble_wide/member*/model.pt
 runs/
 *.mp4
 !demos/**/*.mp4

@@ -346,6 +346,17 @@ On the 8.6k-transition dataset they separate slightly (`cross_attn` and `pointne
 
 ## 4. Reproducing
 
+**Trained checkpoints are in the repo.** The rest of `runs/` is ignored, but the final models
+are committed so they can be evaluated without retraining:
+
+| checkpoint | model |
+|---|---|
+| `runs/block/checkpoint.pt`, `runs/ball/checkpoint.pt`, `runs/block_big/checkpoint.pt` | single PointNet (model, latent table, config, physics pool) |
+| `runs/block/ensemble_wide/`, `runs/ball/ensemble_wide/`, `runs/block_big/ensemble_wide/` | ensemble of 5 wide PointNets (`member0-4/model.pt`); pass the directory as the checkpoint |
+
+`python eval_mpc.py --checkpoint runs/ball/ensemble_wide` or `scripts/run_evals.sh <path>`
+evaluates any of them; the task is read from the checkpoint.
+
 ```bash
 # training (about 45 min each on a 2080 Ti)
 python train_dynamics.py --run-dir runs/block
