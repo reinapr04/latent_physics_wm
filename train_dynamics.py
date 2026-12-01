@@ -60,6 +60,8 @@ from dynamics_model.geometry import (
 from dynamics_model.model import (
     ACTION_SCALE,
     ENCODERS,
+    POS_EMBEDS,
+    READOUTS,
     DynamicsModel,
     LatentTable,
     point_flow_loss,
@@ -118,6 +120,15 @@ class Config:
     feat_dim: int = 128
     hidden: int = 256
     head_layers: int = 3
+    pos_embed: str = "none"  # point coordinates into the encoder: "none" (raw xyz) or "fourier"
+    # attention readout (cross_attn / transformer): "simple" (one bare attention step) or "block"
+    # (pre-norm cross-attention blocks: LayerNorm, residual, feed-forward), readout_layers of them
+    readout: str = "simple"
+    readout_layers: int = 1
+    # transformer / joint_transformer: self-attention layers (0 = the encoder's default: 2 / 3) and
+    # dropout inside them (attention weights, feed-forward, residual branches; training only)
+    tf_layers: int = 0
+    dropout: float = 0.0
     # model input points: every observed point above the table (the block shows ~150-330), then
     # min(table_points, n_in - block points) table points spread evenly by farthest point
     # sampling, then repeats of the block points to fill
@@ -133,6 +144,10 @@ class Config:
     figure_every: int = 2000  # draw the point-flow figure every this many steps (0 = end of phase only)
     batch_size: int = 256
     lr: float = 1e-3
+    # "constant", or "cosine": the learning rate (model and latents) decays from lr to
+    # lr_min_ratio * lr over each training phase, so the val curve settles instead of bouncing
+    lr_schedule: str = "constant"
+    lr_min_ratio: float = 0.05
     weight_decay: float = 1e-4  # model weights only (AdamW)
     latent_lr: float = 1e-2
     latent_l2: float = 1e-3
@@ -288,12 +303,17 @@ def run_rollout(env, cfg, pool, pool_t, ids, policy, buf, rollout_idx):
 
 
 # ------------------------------------------------------------------ training
+# transitions per forward pass when evaluating: activations scale with chunk x points x feature
+# width, and 2048 x 1024 points x 512 features ran a 15 GB GPU out of memory
+EVAL_CHUNK = 512
+
+
 def evaluate(model, latents, t, idx):
     model.eval()
     errs = []
     with torch.no_grad():
-        for i in range(0, len(idx), 2048):
-            b = idx[i:i + 2048]
+        for i in range(0, len(idx), EVAL_CHUNK):
+            b = idx[i:i + EVAL_CHUNK]
             R, tr = model(t["pts_in"][b], t["act_feat"][b], latents(t["setting"][b]))
             errs.append(point_flow_loss(t["pts_loss"][b], R, tr, t["R_gt"][b], t["t_gt"][b]))
     model.train()
@@ -342,7 +362,16 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
 
     losses = []
     best_err, best_state, since_best = float("inf"), None, 0
-    for i in range(1, (max_steps or cfg.max_train_steps) + 1):
+    total = max_steps or cfg.max_train_steps
+    for g_ in opt.param_groups:  # learning rates the schedule scales (kept across phases)
+        g_.setdefault("initial_lr", g_["lr"])
+    for i in range(1, total + 1):
+        if cfg.lr_schedule == "cosine":  # from the full rate down to lr_min_ratio of it over the phase
+            f = cfg.lr_min_ratio + (1 - cfg.lr_min_ratio) * 0.5 * (1 + math.cos(math.pi * (i - 1) / total))
+            for g_ in opt.param_groups:
+                g_["lr"] = g_["initial_lr"] * f
+            if i % 100 == 0:
+                tb.add_scalar("train/lr_factor", f, step[0])
         b = tr_idx[torch.randint(len(tr_idx), (cfg.batch_size,), device=dev)]
         pts_in, pts_loss, R_gt, t_gt = augment(t["pts_in"][b], t["pts_loss"][b], t["R_gt"][b], t["t_gt"][b], cfg)
         z = latents(t["setting"][b])
@@ -417,6 +446,12 @@ def main():
             kw["choices"] = ENCODERS
         if f == "task":
             kw["choices"] = TASKS
+        if f == "lr_schedule":
+            kw["choices"] = ["constant", "cosine"]
+        if f == "pos_embed":
+            kw["choices"] = POS_EMBEDS
+        if f == "readout":
+            kw["choices"] = READOUTS
         # values that differ per task default to None here: filled from the task below
         ap.add_argument("--" + f.replace("_", "-"), default=None if f in per_task else v, **kw)
     args = {k: tuple(v) if isinstance(v, list) else v for k, v in vars(ap.parse_args()).items()}
@@ -467,7 +502,9 @@ def main():
     dev = env.unwrapped.device
 
     model_kwargs = dict(latent_dim=cfg.latent_dim, encoder=cfg.encoder, feat_dim=cfg.feat_dim, hidden=cfg.hidden,
-                        layers=cfg.head_layers, action_scale=tuple(task.action_scale))
+                        layers=cfg.head_layers, action_scale=tuple(task.action_scale), pos_embed=cfg.pos_embed,
+                        readout=cfg.readout, readout_layers=cfg.readout_layers,
+                        tf_layers=cfg.tf_layers or None, dropout=cfg.dropout)
     model = DynamicsModel(**model_kwargs).to(dev)
     latents = LatentTable(len(pool), cfg.latent_dim).to(dev)
     if ckpt is not None:

@@ -119,6 +119,7 @@ class ProbeSampler:
     direction_noise: float = math.pi / 3  # rad, spread around "towards the middle"
     middle: tuple = (0.05, 0.0)  # m, middle of the workspace (world xy)
     near_middle: float = 0.05  # m, closer than this to the middle -> any direction
+    line_width: float = 0.005  # m, half-width of the band the entry point is searched in (outline_entry)
 
     def __call__(self, clouds, k):
         """clouds (M, N, 3) world -> actions (M, k, 7)."""
@@ -139,7 +140,7 @@ class ProbeSampler:
         d = torch.stack([torch.cos(ang), torch.sin(ang)], -1)  # (M, k, 2)
         perp = torch.stack([-d[..., 1], d[..., 0]], -1)
         q = c[:, None] + uniform(-self.lateral, self.lateral)[..., None] * perp
-        p_xy = outline_entry(clouds, top_face(clouds), q, d)
+        p_xy = outline_entry(clouds, top_face(clouds), q, d, self.line_width)
         force = torch.exp(uniform(math.log(self.force[0]), math.log(self.force[1])))
         return torch.cat(
             [p_xy, uniform(*self.height)[..., None], d, force[..., None], uniform(*self.duration)[..., None]], -1
