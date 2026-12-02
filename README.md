@@ -81,7 +81,8 @@ scripts/
   train_ensemble.py    ensemble of models on a saved dataset
   push_stats.py        what random pushes do (for tuning a task's ranges)
   summarize_results.py / plot_results.py   Markdown tables and figures from everything under runs/
-  flow_video.py        demo video: probes, latent fit, MPC with the mean / 4-probe / 16-probe latent, with a point-flow panel
+  flow_video.py        demo clips: probing with held-out error, then MPC with the mean / 4-probe / 16-probe latent, with a point-flow map
+  reach_test.py        where on the table the push primitive can still reach the object (sets flow_video.py's reach rule)
   slurm_run.sh / run_ablations.sh / run_evals.sh   SLURM launchers for the experiments below
   gpu_retry.sh         sbatch wrapper that checks CUDA on arrival and resubmits itself excluding a broken node
   compare_encoders.py  old entry point, now calls ablate.py --group encoders
@@ -444,11 +445,13 @@ Videos (16 of the 64 environments, physics and the planner's prediction vs. outc
 tile): [`demos/block_push_v1/mpc_fitted_64envs.mp4`](demos/block_push_v1/mpc_fitted_64envs.mp4),
 [`demos/roll_ball_v1/mpc_fitted_64envs.mp4`](demos/roll_ball_v1/mpc_fitted_64envs.mp4);
 random pushes on the ball: [`demos/roll_ball_v0/push_demo_ball_seed0.mp4`](demos/roll_ball_v0/push_demo_ball_seed0.mp4).
-The demo videos of `scripts/flow_video.py`, one unseen environment each: 16 probing pushes with the
-latent refitted after each, then MPC from the same start and goal with the mean latent, the latent
-fitted on 4 probes and on 16. Each frame is the camera view beside a top-down map of the point cloud
-with the model's predicted point flow (orange) and what happened (green):
-[`demos/block_push_v2/`](demos/block_push_v2/), [`demos/roll_ball_v2/`](demos/roll_ball_v2/) (`mpc_flow_env<i>.mp4`).
+The demo clips of `scripts/flow_video.py`, four short clips per unseen environment: `probe_env<i>.mp4`
+(16 probing pushes with the latent refitted after each; the prediction error on 8 held-out pushes is
+shown with the mean latent and with the latent fitted so far), then `plan_mean_env<i>.mp4`,
+`plan_fit4_env<i>.mp4` and `plan_fit16_env<i>.mp4` (MPC from the same start and goal with the mean
+latent, the latent fitted on 4 probes and on 16). Each frame is the camera view beside a top-down map
+of the point cloud with the model's predicted point flow (orange) and what happened (green):
+[`demos/block_push_v2/`](demos/block_push_v2/), [`demos/roll_ball_v2/`](demos/roll_ball_v2/).
 
 #### Image features vs. point cloud
 

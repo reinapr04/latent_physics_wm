@@ -1,26 +1,25 @@
-"""Demo videos of test-time adaptation, one environment per video: probing, then planning.
+"""Short demo clips of test-time adaptation, one environment per clip set: probing, then planning.
 
-Each video follows one environment with physics never seen in training, as [camera | map]:
-the camera view beside a top-down map of the point cloud the model sees, where blue is the object
-now, orange is where the model expects it after the push (with the predicted point flow), and
-green is where it actually went (drawn once the push is over). Four phases, announced by banners:
-  1. probing: --probes pushes; after every probe the latent is refitted on the probes so far, so
-     the orange prediction closes in on the green outcome (probes after --probes-fitted are
-     fast-forwarded). A bar chart under the map tracks the prediction error of every probe, grey
-     with the mean latent vs. orange with the latent fitted on the probes so far. Probes use a
-     gentler force range than the evaluation and point towards the middle of the table; an object
-     that still ends up out of the arm's reach is re-centred before the next probe.
-  2. planning with the mean latent (no adaptation): push the object to a goal with MPC
-  3. planning with the latent fitted on --probes-fitted probes (4)
-  4. planning with the latent fitted on all probes (16)
-Phases 2-4 start from the same object position and goal, both where the arm can push in any
-direction; an episode whose object gets out of reach ends there. A closing card sums up the three.
+For each environment with physics never seen in training, four clips of at most ~20 s each, all
+[camera | map]: the camera view beside a top-down map of the object's points as the model sees them, where blue
+is the object now, orange is where the model expects it after the push (with the predicted point
+flow) and green is where it actually went (drawn once the push is over).
+  probe_env<i>.mp4      --probes probing pushes; after every probe the latent is refitted on the probes
+                        so far. The first --probes-shown are shown in motion, the rest as outcome stills.
+                        Before probing, --test-pushes pushes are executed (not shown) and stored; after
+                        every probe the clip states the error of the latent fitted so far on those same
+                        held-out pushes next to the mean latent's, and a closing card gives the two numbers.
+  plan_mean_env<i>.mp4  planning with the mean latent (no adaptation): push the object to a goal with MPC
+  plan_fit4_env<i>.mp4  planning with the latent fitted on --probes-fitted probes (4)
+  plan_fit16_env<i>.mp4 planning with the latent fitted on all probes (16); ends with a card summing up the three
+The three planning clips start from the same object position and goal. Probes use the evaluation's
+force range (informative pushes need to move the object) and point towards the middle of the table;
+an object the arm could not reach is re-centred (measured with scripts/reach_test.py: a push makes contact only while its
+pre-contact point is within ~0.77 m of the arm's base), and a planning episode whose object gets out
+of reach ends there.
 
-"Out of reach" means the gripper cannot get behind the object for the push it needs (towards the
-middle while probing, towards the goal while planning): measured with scripts/reach_test.py, a
-push makes contact only while its pre-contact point is within about 0.77 m of the arm's base.
-
-Outputs (in --out): mpc_flow_env<i>.mp4 for every environment (1024 x 512 px).
+Rerunning the same command resumes after a preemption: finished phases are recorded in
+<out>/state.pt and skipped (delete it to start over).
 
     python scripts/flow_video.py --checkpoint runs/block/ensemble_wide --out demos/block_push_v2
     python scripts/flow_video.py --checkpoint runs/ball/ensemble_wide --out demos/roll_ball_v2
@@ -56,6 +55,7 @@ from dynamics_model.geometry import (  # noqa: E402
     world_to_frame, world_transform_to_frame,
 )
 from dynamics_model.latent_inference import infer_latents  # noqa: E402
+from dynamics_model.model import point_flow_loss  # noqa: E402
 from env import PushPrimitiveConfig, get_task, make_push_env  # noqa: E402
 from env.demo_push_primitive import _font  # noqa: E402
 from env.observation import OBS_MODE, split_obs  # noqa: E402
@@ -65,7 +65,13 @@ from train_dynamics import TEST_SEED, Config, make_physics_pool, task_defaults  
 
 TILE = 512  # px: camera tile and map are both TILE x TILE
 PAPER = "#F7F6F1"
-C = dict(table="#CFCAC0", before="#3F6AA8", pred="#E07A2F", actual="#2E9E5B", push="#16213A", goal="#D94A52", ink="#16213A")
+GRID = 0.05  # m, graph-paper spacing of the map
+C = dict(table="#CFCAC0", grid="#DDD9CF", gridminor="#ECE9E1", before="#3F6AA8", pred="#E07A2F", actual="#2E9E5B", push="#16213A", goal="#D94A52",
+         ink="#16213A", grey="#B8B3A8")
+BASE_XY = (-0.615, 0.0)  # m, the arm's base
+R_REACH = 0.77  # m, farthest pre-contact point the gripper reaches (scripts/reach_test.py)
+GRIP = 0.06  # m, pre-contact gap: standoff + pusher radius + margin
+R_ANY = 0.70  # m, object positions the arm can push in any direction
 
 
 class MapPanel:
@@ -76,35 +82,32 @@ class MapPanel:
         self.fig = plt.figure(figsize=(size / dpi, size / dpi), dpi=dpi)
         self.fig.patch.set_facecolor(PAPER)
         self.ax = self.fig.add_axes([0.03, 0.10, 0.94, 0.74])
-        self.ax_bar = self.fig.add_axes([0.12, 0.10, 0.85, 0.17])
         self.title = self.fig.text(0.04, 0.955, "", fontsize=11.5, fontweight="bold", color=C["ink"], va="top")
-        self.sub = self.fig.text(0.04, 0.9, "", fontsize=9.5, color="#44506A", va="top")
+        self.sub = self.fig.text(0.04, 0.9, "", fontsize=9, color="#44506A", va="top")
         self.rng = np.random.default_rng(0)
 
-    def render(self, window, goal, goal_radius, cloud, action, pred, actual, title, sub, bars=None, bar_total=16,
-               max_arrows=12):
+    def render(self, window, goal, goal_radius, cloud, action, pred, actual, title, sub, max_arrows=12):
         """cloud, pred, actual: (N, 3) world, corresponded by index (actual may be None); action (7,)
-        world; window = (cx, cy, half). bars = (errors with the mean latent, errors with the latent so
-        far) in cm per probe done so far: draws the bar chart under the map. Returns (size, size, 3)."""
+        world; window = (cx, cy, half). Returns (size, size, 3) uint8."""
         ax = self.ax
         ax.cla()
-        ax.set_facecolor(PAPER)
-        if bars is None:
-            self.ax_bar.set_visible(False)
-            ax.set_position([0.03, 0.10, 0.94, 0.74])
-        else:
-            ax.set_position([0.03, 0.38, 0.94, 0.48])
-            self.ax_bar.set_visible(True)
-            self.ax_bar.set_position([0.12, 0.145, 0.85, 0.16])
-            self._bars(*bars, total=bar_total)
+        ax.set_facecolor("#FCFBF8")
         cx, cy, half = window
-        raised = cloud[:, 2] > TABLE_Z
-        table = cloud[~raised]
+        # graph-paper background: 5 cm lines, 1 cm minor lines
+        lo, hi = math.floor((cx - half) / GRID) * GRID, math.ceil((cx + half) / GRID) * GRID
+        major = np.arange(lo, hi + 1e-6, GRID)
+        minor = np.arange(lo, hi + 1e-6, GRID / 5)
+        for v in minor:
+            ax.axvline(v, color=C["gridminor"], lw=0.5, zorder=0)
+            ax.axhline(v, color=C["gridminor"], lw=0.5, zorder=0)
+        for v in major:
+            ax.axvline(v, color=C["grid"], lw=0.9, zorder=0)
+            ax.axhline(v, color=C["grid"], lw=0.9, zorder=0)
+        raised = cloud[:, 2] > TABLE_Z  # only the object's points are drawn; the table samples are left out
         ridx = np.nonzero(raised)[0]
         if len(ridx):
             _, u = np.unique(cloud[ridx], axis=0, return_index=True)  # object points repeat to fill slots
             ridx = ridx[u]
-        ax.scatter(table[:, 0], table[:, 1], s=5, c=C["table"], linewidths=0)
         if goal is not None:
             ax.add_patch(Circle(goal, 0.1, fc=C["goal"], ec=C["goal"], alpha=0.16, lw=1.5))
             ax.add_patch(Circle(goal, goal_radius, fc="none", ec=C["goal"], lw=1.5))
@@ -126,9 +129,7 @@ class MapPanel:
         ax.annotate("", xy=(p[0], p[1]), xytext=(p[0] - 0.07 * dv[0], p[1] - 0.07 * dv[1]),
                     arrowprops=dict(arrowstyle="-|>", color=C["push"], lw=2.5))
         ax.plot(p[0], p[1], "o", ms=4.5, c=C["push"])
-        x1, y = cx + half - 0.02, cy - half + 0.02  # 10 cm scale bar
-        ax.plot([x1 - 0.1, x1], [y, y], color=C["ink"], lw=2)
-        ax.text(x1 - 0.05, y + 0.008, "10 cm", ha="center", fontsize=8.5, color=C["ink"])
+        ax.text(cx + half - 0.01, cy - half + 0.012, "grid 5 cm", ha="right", fontsize=8, color="#6B7590")
         ax.set_xlim(cx - half, cx + half)
         ax.set_ylim(cy - half, cy + half)
         ax.set_aspect("equal")
@@ -146,36 +147,6 @@ class MapPanel:
         if img.shape[0] != self.size or img.shape[1] != self.size:
             img = np.asarray(Image.fromarray(img).resize((self.size, self.size)))
         return img
-
-
-def _bars_impl(self, em, ef, total):
-    ax = self.ax_bar
-    ax.cla()
-    ax.set_facecolor(PAPER)
-    x = np.arange(1, len(em) + 1)
-    ax.bar(x - 0.2, em, width=0.38, color="#B8B3A8", linewidth=0)
-    xf = np.array([i + 1 for i, v in enumerate(ef) if v is not None])
-    vf = [v for v in ef if v is not None]
-    if len(xf):
-        ax.bar(xf + 0.2, vf, width=0.38, color=C["pred"], linewidth=0)
-    ax.set_xlim(0.3, total + 0.7)
-    ax.set_xticks([1, 4, 8, 12, 16] if total >= 16 else list(range(1, total + 1)))
-    ax.set_ylim(0, max(3.0, 1.15 * max(list(em) + vf)) if len(em) else 3.0)
-    ax.tick_params(labelsize=7.5, length=2)
-    ax.set_ylabel("error (cm)", fontsize=8, labelpad=2)
-    ax.set_title("error per probe:  grey = mean latent,  orange = latent fitted so far",
-                 fontsize=7, loc="left", color="#44506A", pad=3)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-
-
-MapPanel._bars = _bars_impl
-
-
-BASE_XY = (-0.615, 0.0)  # m, the arm's base
-R_REACH = 0.77  # m, farthest pre-contact point the gripper reaches (scripts/reach_test.py)
-GRIP = 0.06  # m, pre-contact gap: standoff + pusher radius + margin
-R_ANY = 0.70  # m, object positions the arm can push in any direction (R_REACH - GRIP - object size)
 
 
 def out_of_reach(p, target_xy, half):
@@ -217,7 +188,7 @@ def tile_text(frame, line1, line2, f1, f2):
 
 
 def overlay(frame, lines, fonts):
-    """Dim the whole frame and write centred lines over it (phase banners, closing card)."""
+    """Dim the whole frame and write centred lines over it (banners, closing cards)."""
     img = Image.fromarray(frame).convert("RGBA")
     img = Image.alpha_composite(img, Image.new("RGBA", img.size, (10, 14, 30, 178)))
     d = ImageDraw.Draw(img)
@@ -233,28 +204,36 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--checkpoint", required=True, help="checkpoint file or ensemble directory")
     ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--num-envs", type=int, default=4, help="environments with unseen physics (one video each)")
+    ap.add_argument("--num-envs", type=int, default=4, help="environments with unseen physics (one clip set each)")
     ap.add_argument("--seed", type=int, default=TEST_SEED)
+    ap.add_argument("--test-pushes", type=int, default=12,
+                    help="held-out pushes for the error numbers (executed first, not shown); scored on those that moved the object")
     ap.add_argument("--probes", type=int, default=16, help="probing pushes per environment")
-    ap.add_argument("--probes-fitted", type=int, default=4, help="probes of the 'fitted' condition; later probes are fast-forwarded")
-    ap.add_argument("--probe-force-max", type=float, default=None,
-                    help="N; gentler than the evaluation so the object stays in reach (default: ball 2.0, block 3.0)")
+    ap.add_argument("--probes-fitted", type=int, default=4, help="probes of the 'fitted' condition")
+    ap.add_argument("--probes-shown", type=int, default=3, help="probes shown in motion; the rest appear as outcome stills")
+    ap.add_argument("--probe-force-max", type=float, default=None, help="N (default: the task's maximum, as in the evaluation)")
     ap.add_argument("--fit-steps", type=int, default=200)
-    ap.add_argument("--max-pushes", type=int, default=6, help="MPC pushes per planning episode")
+    ap.add_argument("--max-pushes", type=int, default=5, help="MPC pushes per planning episode")
     ap.add_argument("--samples", type=int, default=1024)
     ap.add_argument("--success-radius", type=float, default=0.02)
     ap.add_argument("--uniform-fraction", type=float, default=0.1)
-    ap.add_argument("--stride", type=int, default=3, help="keep every n-th control step of a push")
-    ap.add_argument("--ff-stride", type=int, default=12, help="stride of the fast-forwarded probes")
-    ap.add_argument("--hold", type=int, default=30, help="frames showing the outcome after a push")
-    ap.add_argument("--ff-hold", type=int, default=6)
-    ap.add_argument("--banner", type=int, default=50, help="frames of each phase banner")
+    ap.add_argument("--push-seconds", type=float, default=2.2, help="video seconds per push in motion (sets the frame stride)")
+    ap.add_argument("--probe-seconds", type=float, default=2.6, help="video seconds per probe shown in motion")
+    ap.add_argument("--hold", type=int, default=20, help="frames showing the outcome after a push")
+    ap.add_argument("--probe-hold", type=int, default=14)
+    ap.add_argument("--ff-hold", type=int, default=12, help="frames per fast-forwarded probe (outcome still)")
+    ap.add_argument("--banner", type=int, default=30, help="frames of each banner")
+    ap.add_argument("--card", type=int, default=40, help="frames of each closing card")
     ap.add_argument("--fps", type=int, default=25)
     ap.add_argument("--task", default=None)
     args = ap.parse_args()
     t_start = time.time()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    state_path = out / "state.pt"
+    state = torch.load(state_path, weights_only=False) if state_path.exists() else {"done": []}
+    if state["done"]:
+        print(f"resuming: phases done {state['done']}", flush=True)
 
     model, z_mean, files, ck_task = load_model(args.checkpoint, "cpu")
     task = get_task(args.task or ck_task)
@@ -262,7 +241,7 @@ def main():
     pool, pool_t = make_physics_pool(cfg)
     n = cfg.num_envs
     env = make_push_env(num_envs=n, obs_mode=OBS_MODE, task=task,
-                        push_config=PushPrimitiveConfig(phase_timeout=2.0, record_envs=n, record_frames=True),
+                        push_config=PushPrimitiveConfig(phase_timeout=2.0, record_envs=n, record_frames=False),
                         render_mode="rgb_array",
                         human_render_camera_configs=dict(width=TILE, height=TILE,
                                                          pose=sapien_utils.look_at([0.45, 0.45, 0.6], [0.05, 0.0, 0.0])))
@@ -281,19 +260,48 @@ def main():
     f_big, f_small, f_banner, f_banner2 = _font(20), _font(16), _font(34), _font(20)
     panel = MapPanel()
     import imageio
-    writers = [imageio.get_writer(str(out / f"mpc_flow_env{i}.mp4"), fps=args.fps, macro_block_size=8) for i in range(n)]
     z_mean_n = z_mean.expand(n, -1).clone()
-    buf = TransitionBuffer(val_fraction=0.0, seed=args.seed)
     obj_name = "ball" if task.shape == "sphere" else "block"
+    middle = torch.tensor([0.05, 0.0])
+    middle_n = middle.to(dev).expand(n, 2)
 
-    def emit(i, cam, pan, lines=None, fonts=None, times=1):
+    def writer(name):
+        return imageio.get_writer(str(out / f"{name}.mp4"), fps=args.fps, macro_block_size=8)
+
+    def emit(w, cam, pan, lines=None, fonts=None, times=1):
         frame = np.concatenate([cam, pan], axis=1)
         if lines:
             frame = overlay(frame, lines, fonts)
         for _ in range(times):
-            writers[i].append_data(frame)
+            w.append_data(frame)
 
-    def fit_latent(k):
+    def stride_for(steps, seconds):
+        return max(1, math.ceil(steps / (seconds * args.fps)))
+
+    def true_motion(p0, q0, p1, q1):
+        if task.rotation:
+            return pose_change(p0, q0, p1, q1)
+        return torch.eye(3, device=dev).expand(n, 3, 3), p1 - p0
+
+    def store(buf, obs_before, cloud, n_obs, a, p0, q0, p1, q1, info):
+        """Store a transition exactly as train_dynamics.run_rollout does; returns the world rigid motion."""
+        loss_pts, valid_loss = block_points(obs_before, seg_ids, cfg.n_loss)
+        R, t = true_motion(p0, q0, p1, q1)
+        origin, R_a = action_frame(a)
+        R_f, t_f = world_transform_to_frame(R, t, origin, R_a)
+        keep = (n_obs >= 10) & valid_loss & (p0[:, 2] > 0) & (p1[:, 2] > 0) & torch.isfinite(t_f).all(-1)
+        buf.add(pts_in=model_input(cloud, a)[keep], pts_loss=world_to_frame(loss_pts, origin, R_a)[keep],
+                act_feat=action_features(a)[keep], R_gt=R_f[keep], t_gt=t_f[keep], setting=ids_t[keep],
+                action=a[keep], physics=pool_t[ids_t][keep], made_contact=info["push"]["made_contact"][keep])
+        return R, t
+
+    def recentre(p1, stray, seed):
+        """Put strayed objects back in the middle of the table (physics unchanged)."""
+        xy = p1[:, :2].cpu().clone()
+        xy[stray.cpu()] = middle
+        return env.reset(seed=seed, options={"block_xy": xy, "goal_xy": u.goal_region.pose.p[:, :2].cpu()})[0]
+
+    def fit_latent(buf, k):
         data = buf.tensors(dev)
         env_of = data["setting"]
         idx = torch.cat([(env_of == e).nonzero().flatten()[:k] for e in range(n)])
@@ -302,95 +310,125 @@ def main():
         has = torch.bincount(env_of[idx], minlength=n) > 0
         return torch.where(has[:, None], z, z_mean.expand(n, -1))
 
-    def true_motion(p0, q0, p1, q1):
-        if task.rotation:
-            return pose_change(p0, q0, p1, q1)
-        return torch.eye(3, device=dev).expand(n, 3, 3), p1 - p0
+    if "probe" not in state["done"]:
+        # ---------------------------------------------------------------- 0. held-out test pushes (not shown)
+        test_buf = TransitionBuffer(val_fraction=0.0, seed=args.seed + 7)
+        tester = ProbeSampler(shape=task.shape, height=task.probe_height, force=(0.3, cfg.max_force),
+                              duration=(cfg.min_duration + 0.1, cfg.max_duration), direction_noise=math.pi / 4)
+        print(f"{args.test_pushes} held-out test pushes per environment ...", flush=True)
+        for j in range(args.test_pushes):
+            obs, _ = split_obs(obs, env)
+            cloud, n_obs = observed_cloud(obs, cfg.n_in, cfg.table_points)
+            a = tester(cloud, 1)[:, 0]
+            p0, q0 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
+            obs_before = obs
+            obs, _, _, _, info = env.step(a)
+            p1, q1 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
+            store(test_buf, obs_before, cloud, n_obs, a, p0, q0, p1, q1, info)
+            stray = out_of_reach(p1, middle_n, task.half_size)
+            if stray.any():
+                obs = recentre(p1, stray, args.seed + 100 + j)
+        test = test_buf.tensors(dev)
+        eye = torch.eye(3, device=dev).expand(len(test["setting"]), 3, 3)
+        moved = point_flow_loss(test["pts_loss"], eye, torch.zeros_like(test["t_gt"]), test["R_gt"], test["t_gt"]) > 0.005
+        if moved.sum() >= n:  # score only pushes that moved the object (> 5 mm), as the evaluation does
+            test = {k: v[moved] for k, v in test.items()}
+        test_env = test["setting"]
+        test_count = torch.bincount(test_env, minlength=n).clamp_min(1).float()
+        print(f"stored {len(test_env)} test transitions that moved the object", flush=True)
 
-    # ---------------------------------------------------------------- 1. probing
-    f_max = args.probe_force_max or (2.0 if task.shape == "sphere" else min(3.0, cfg.max_force))
-    probe = ProbeSampler(shape=task.shape, height=task.probe_height, force=(0.3, f_max),
-                         duration=(cfg.min_duration + 0.1, cfg.max_duration), direction_noise=math.pi / 4)
-    z_sofar, z_fitted = z_mean_n, {}
-    hist_mean, hist_fit = [[] for _ in range(n)], [[] for _ in range(n)]  # per-probe errors, cm
-    middle = torch.tensor([0.05, 0.0])
-    print(f"probing: {args.probes} pushes per environment ...", flush=True)
-    for j in range(args.probes):
-        obs, _ = split_obs(obs, env)
-        cloud, n_obs = observed_cloud(obs, cfg.n_in, cfg.table_points)
-        loss_pts, valid_loss = block_points(obs, seg_ids, cfg.n_loss)
-        a = probe(cloud, 1)[:, 0]
-        with torch.no_grad():
-            pred = imagine_next_cloud(model, cloud, a, z_sofar)
-            pred_mean = imagine_next_cloud(model, cloud, a, z_mean_n)
-        pred_xy = block_position(pred, task.half_size)[:, :2]
-        pred_xy_mean = block_position(pred_mean, task.half_size)[:, :2]
-        p0, q0 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
-        obs, _, _, _, info = env.step(a)
-        p1, q1 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
-        R, t = true_motion(p0, q0, p1, q1)
-        origin, R_a = action_frame(a)  # store the transition exactly as train_dynamics.run_rollout does
-        R_f, t_f = world_transform_to_frame(R, t, origin, R_a)
-        keep = (n_obs >= 10) & valid_loss & (p0[:, 2] > 0) & (p1[:, 2] > 0) & torch.isfinite(t_f).all(-1)
-        buf.add(pts_in=model_input(cloud, a)[keep], pts_loss=world_to_frame(loss_pts, origin, R_a)[keep],
-                act_feat=action_features(a)[keep], R_gt=R_f[keep], t_gt=t_f[keep], setting=ids_t[keep],
-                action=a[keep], physics=pool_t[ids_t][keep], made_contact=info["push"]["made_contact"][keep])
-        actual = cloud @ R.transpose(-1, -2) + t[:, None]
-        err = (pred_xy - p1[:, :2]).norm(dim=1)
-        err_mean = (pred_xy_mean - p1[:, :2]).norm(dim=1)
-        stray = out_of_reach(p1, middle.to(dev).expand(n, 2), task.half_size)  # can the next probe reach it?
-        cl, af, pf, ac = (x.cpu().numpy() for x in (cloud, a, pred, actual))
-        frames = info["push"]["frames"]  # (steps, n, H, W, 3)
-        fast = j >= args.probes_fitted
-        stride, hold = (args.ff_stride, args.ff_hold) if fast else (args.stride, args.hold)
-        with_z = f"latent from {j} probe{'s' if j != 1 else ''}" if j else "mean latent, no probes yet"
+        @torch.no_grad()
+        def test_error(z):
+            """(n,) mean point-flow error (cm) of latent z (n, L) on each environment's held-out pushes."""
+            R, tr = model(test[model.input_key], test["act_feat"], z[test_env], act_world=test["action"])
+            err = point_flow_loss(test["pts_loss"], R, tr, test["R_gt"], test["t_gt"])
+            return 100 * torch.zeros(n, device=dev).index_add_(0, test_env, err) / test_count
+
+        obs = recentre(u.obj.pose.p, torch.ones(n, dtype=torch.bool, device=dev), args.seed + 99)  # start probing centred
+
+        # ---------------------------------------------------------------- 1. probing, with the held-out error chart
+        env.cfg.record_frames = True
+        f_max = args.probe_force_max or cfg.max_force
+        probe = ProbeSampler(shape=task.shape, height=task.probe_height, force=(0.3, f_max),
+                             duration=(cfg.min_duration + 0.1, cfg.max_duration), direction_noise=math.pi / 4)
+        buf = TransitionBuffer(val_fraction=0.0, seed=args.seed)
+        z_sofar, z_fitted = z_mean_n, {}
+        last_probe = [None] * n  # (camera frame, map panel) of each env's last probe, for its closing card
+        errs = [test_error(z_mean_n).cpu()]  # errs[k][i]: held-out error of env i with the latent from k probes
+        w_probe = [writer(f"probe_env{i}") for i in range(n)]
+        print(f"probing: {args.probes} pushes per environment ...", flush=True)
+        for j in range(args.probes):
+            obs, _ = split_obs(obs, env)
+            cloud, n_obs = observed_cloud(obs, cfg.n_in, cfg.table_points)
+            a = probe(cloud, 1)[:, 0]
+            with torch.no_grad():
+                pred = imagine_next_cloud(model, cloud, a, z_sofar)
+            pred_xy = block_position(pred, task.half_size)[:, :2]
+            p0, q0 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
+            obs_before = obs
+            obs, _, _, _, info = env.step(a)
+            p1, q1 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
+            R, t = store(buf, obs_before, cloud, n_obs, a, p0, q0, p1, q1, info)
+            actual = cloud @ R.transpose(-1, -2) + t[:, None]
+            err = (pred_xy - p1[:, :2]).norm(dim=1)
+            stray = out_of_reach(p1, middle_n, task.half_size)
+            z_sofar = fit_latent(buf, j + 1)
+            errs.append(test_error(z_sofar).cpu())
+            if j + 1 == args.probes_fitted:
+                z_fitted[args.probes_fitted] = z_sofar
+            cl, af, pf, ac = (x.cpu().numpy() for x in (cloud, a, pred, actual))
+            frames = info["push"]["frames"]  # (steps, n, H, W, 3)
+            shown = j < args.probes_shown
+            with_z = f"latent from {j} probe{'s' if j != 1 else ''}" if j else "mean latent, no probes yet"
+            for i in range(n):
+                c = (p0[i, :2] + p1[i, :2]).cpu() / 2
+                win = (float(c[0]), float(c[1]), max(0.16, 0.6 * float((p1[i, :2] - p0[i, :2]).norm()) + 0.05))
+                e0, e_prev, e_now = float(errs[0][i]), float(errs[j][i]), float(errs[j + 1][i])
+                held = f"held-out error: {e0:.1f} cm (mean latent) -> {e_prev:.1f} cm ({j} probe{'s' if j != 1 else ''})" if j else \
+                    f"held-out error with the mean latent: {e0:.1f} cm"
+                title = f"Probe {j + 1} of {args.probes}" + ("" if shown else "  (fast forward)")
+                line1 = f"1  Probing  -  push {j + 1} of {args.probes}"
+                if j == 0:
+                    sub = f"this {obj_name}: mass {phys['mass'][i]:.2f} kg, friction {phys['static_friction'][i]:.2f}"
+                    if task.shape == "sphere":
+                        sub += f", damping {phys['linear_damping'][i]:.1f}"
+                    pan0 = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], None, title, held)
+                    emit(w_probe[i], tile_text(frames[0, i].numpy(), line1, "pushing ...", f_big, f_small), pan0,
+                         [f"1  Probing: {args.probes} pushes to identify the physics", sub, "(the model is never told these values)"],
+                         [f_banner, f_banner2, f_banner2], args.banner)
+                if shown:
+                    pan_pred = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], None, title, held)
+                    st = stride_for(frames.shape[0], args.probe_seconds)
+                    for s in range(0, frames.shape[0], st):
+                        emit(w_probe[i], tile_text(frames[s, i].numpy(), line1, "pushing ...", f_big, f_small), pan_pred)
+                pan_out = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], ac[i], title,
+                                       f"held-out error: {e0:.1f} cm (mean latent) -> {e_now:.1f} cm ({j + 1} probe{'s' if j else ''})")
+                note = f"latent refit on {j + 1} probe{'s' if j else ''}" + ("  -  re-centred" if stray[i] else "")
+                emit(w_probe[i], tile_text(frames[-1, i].numpy(), line1, note, f_big, f_small), pan_out,
+                     times=args.probe_hold if shown else args.ff_hold)
+                last_probe[i] = (frames[-1, i].numpy(), pan_out)
+            if stray.any():
+                obs = recentre(p1, stray, args.seed + 1 + j)
+            print(f"probe {j + 1:2d}: held-out error (cm) " + " ".join(f"{float(e):4.1f}" for e in errs[-1]), flush=True)
+        z_fitted[args.probes] = z_sofar
         for i in range(n):
-            c = (p0[i, :2] + p1[i, :2]).cpu() / 2
-            win = (float(c[0]), float(c[1]), max(0.16, 0.6 * float((p1[i, :2] - p0[i, :2]).norm()) + 0.05))
-            title = f"Probe {j + 1} of {args.probes}" + ("  (fast forward)" if fast else "")
-            before = (list(hist_mean[i]), list(hist_fit[i]))
-            pan_pred = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], None, title,
-                                    f"prediction with the {with_z}", bars=before, bar_total=args.probes)
-            hist_mean[i].append(100 * float(err_mean[i]))
-            hist_fit[i].append(100 * float(err[i]) if j else None)
-            pan_out = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], ac[i], title,
-                                   f"prediction error {100 * err[i]:.1f} cm" + (f"  (mean latent: {100 * err_mean[i]:.1f} cm)" if j else ""),
-                                   bars=(hist_mean[i], hist_fit[i]), bar_total=args.probes)
-            line1 = f"1  Probing  -  push {j + 1} of {args.probes}"
-            if j == 0:
-                first = tile_text(frames[0, i].numpy(), line1, "pushing ...", f_big, f_small)
-                sub = f"this {obj_name}: mass {phys['mass'][i]:.2f} kg, friction {phys['static_friction'][i]:.2f}"
-                if task.shape == "sphere":
-                    sub += f", damping {phys['linear_damping'][i]:.1f}"
-                emit(i, first, pan_pred, [f"1  Probing: {args.probes} pushes to identify the physics", sub,
-                                          "(the model is never told these values)"], [f_banner, f_banner2, f_banner2], args.banner)
-            for s in range(0, frames.shape[0], stride):
-                emit(i, tile_text(frames[s, i].numpy(), line1, "pushing ...", f_big, f_small), pan_pred)
-            note = f"latent refitted on {j + 1} probe{'s' if j else ''}" + ("  -  object out of reach, re-centred" if stray[i] else "")
-            emit(i, tile_text(frames[-1, i].numpy(), line1, note, f_big, f_small), pan_out, times=hold)
-        if stray.any():  # put strayed objects back in the middle of the table (physics unchanged)
-            xy = p1[:, :2].cpu().clone()
-            xy[stray.cpu()] = middle
-            obs, _ = env.reset(seed=args.seed + 1 + j, options={"block_xy": xy, "goal_xy": u.goal_region.pose.p[:, :2].cpu()})
-        z_sofar = fit_latent(j + 1)
-        if j + 1 == args.probes_fitted:
-            z_fitted[args.probes_fitted] = z_sofar
-        print(f"probe {j + 1:2d}: prediction error (cm) " + " ".join(f"{100 * e:4.1f}" for e in err.tolist()), flush=True)
-    z_fitted[args.probes] = z_sofar
-    late = slice(args.probes_fitted, args.probes)  # probes after the 'fitted' condition's: a held-out-ish comparison
-    for i in range(n):
-        m = float(np.mean(hist_mean[i][late]))
-        f = float(np.mean([v for v in hist_fit[i][late] if v is not None]))
-        last = tile_text(frames[-1, i].numpy(), f"1  Probing done", f"latent fitted on {args.probes} probes", f_big, f_small)
-        emit(i, last, panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], ac[i], f"Probing done",
-                                   "", bars=(hist_mean[i], hist_fit[i]), bar_total=args.probes),
-             [f"Probing done: latent fitted on {args.probes} pushes",
-              f"error on probes {args.probes_fitted + 1}-{args.probes}: {f:.1f} cm with the fitted latent",
-              f"vs {m:.1f} cm with the mean latent"], [f_banner, f_banner2, f_banner2], args.banner + 20)
-        print(f"env{i}: error on probes {args.probes_fitted + 1}-{args.probes}: fitted {f:.1f} cm, mean latent {m:.1f} cm")
-    print(f"stored {len(buf)} probe transitions", flush=True)
+            e0, eN = float(errs[0][i]), float(errs[-1][i])
+            emit(w_probe[i], tile_text(last_probe[i][0], "1  Probing done", f"latent fitted on {args.probes} probes", f_big, f_small),
+                 last_probe[i][1], [f"Probing done: latent fitted on {args.probes} pushes",
+                           f"error on held-out pushes: {e0:.1f} cm with the mean latent",
+                           f"-> {eN:.1f} cm with the fitted latent"], [f_banner, f_banner2, f_banner2], args.card)
+            w_probe[i].close()
+            print(f"env{i}: held-out error {e0:.1f} cm (mean latent) -> {float(errs[args.probes_fitted][i]):.1f} cm (4 probes)"
+                  f" -> {eN:.1f} cm ({args.probes} probes)")
 
-    # ---------------------------------------------------------------- 2. planning, three latents
+        state.update(done=state["done"] + ["probe"], z4=z_fitted[args.probes_fitted].cpu(), z16=z_fitted[args.probes].cpu(),
+                     errs=[e.tolist() for e in errs])
+        torch.save(state, state_path)
+    else:
+        env.cfg.record_frames = True
+        z_fitted = {args.probes_fitted: state["z4"].to(dev), args.probes: state["z16"].to(dev)}
+
+    # ---------------------------------------------------------------- 2. planning, three latents, one clip each
     sampler = ActionSampler(uniform_fraction=args.uniform_fraction, force=(cfg.min_force, cfg.max_force),
                             duration=(cfg.min_duration, cfg.max_duration), height=task.push_height, shape=task.shape)
     idle = torch.tensor([-0.25, 0.35, 0.15, 0.0, 1.0, 0.2, 0.3], device=dev)
@@ -400,17 +438,20 @@ def main():
     goal = goal_cpu.to(dev)
     windows = [(float(c[0]), float(c[1]), max(0.17, 0.6 * float((start_xy[i] - goal_cpu[i]).norm()) + 0.05))
                for i, c in enumerate((start_xy + goal_cpu) / 2)]
-    conditions = [("mean latent (no probes)", "mean latent", z_mean_n),
-                  (f"latent from {args.probes_fitted} probes", f"latent from {args.probes_fitted} probes", z_fitted[args.probes_fitted]),
-                  (f"latent from {args.probes} probes", f"latent from {args.probes} probes", z_fitted[args.probes])]
-    outcomes = {i: [] for i in range(n)}
-    last_cam, last_pan = [None] * n, [None] * n
-    for k, (name, short, z) in enumerate(conditions, start=2):
+    conditions = [("mean", "mean latent (no probes)", "mean latent", z_mean_n),
+                  ("fit4", f"latent from {args.probes_fitted} probes", f"latent from {args.probes_fitted} probes", z_fitted[args.probes_fitted]),
+                  ("fit16", f"latent from {args.probes} probes", f"latent from {args.probes} probes", z_fitted[args.probes])]
+    outcomes = state.get("outcomes", {i: [] for i in range(n)})
+    for k, (tag, name, short, z) in enumerate(conditions, start=2):
+        if f"plan_{tag}" in state["done"]:
+            continue
+        ws = [writer(f"plan_{tag}_env{i}") for i in range(n)]
         torch.manual_seed(args.seed)  # same MPC randomness for every condition
         obs, _ = env.reset(seed=args.seed, options={"block_xy": start_xy, "goal_xy": goal_cpu})
         done = torch.zeros(n, dtype=torch.bool, device=dev)
-        lost = torch.zeros(n, dtype=torch.bool, device=dev)  # episode ended with the object out of reach
+        lost = torch.zeros(n, dtype=torch.bool, device=dev)
         pushes_used = torch.full((n,), args.max_pushes, device=dev)
+        last_cam, last_pan = [None] * n, [None] * n
         for step in range(args.max_pushes):
             obs, _ = split_obs(obs, env)
             cloud, _ = observed_cloud(obs, cfg.n_in, cfg.table_points)
@@ -427,7 +468,7 @@ def main():
             p1, q1 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
             dist = (p1[:, :2] - goal).norm(dim=1)
             off = p1[:, 2] < 0
-            oor = out_of_reach(p1, goal, task.half_size)  # can the arm still push it towards the goal?
+            oor = out_of_reach(p1, goal, task.half_size)
             newly = ~done & ((dist < args.success_radius) | oor)
             lost |= newly & oor & ~(dist < args.success_radius)
             pushes_used[newly] = step + 1
@@ -436,6 +477,7 @@ def main():
             actual = cloud @ R.transpose(-1, -2) + t[:, None]
             cl, af, pf, ac = (x.cpu().numpy() for x in (cloud, a, pred, actual))
             frames = info["push"]["frames"]
+            st = stride_for(frames.shape[0], args.push_seconds)
             for i in range(n):
                 if was_done[i]:
                     continue
@@ -447,17 +489,16 @@ def main():
                                        f"ended {100 * dist[i]:.1f} cm from the goal (predicted {100 * pred_d[i]:.1f})")
                 line1 = f"{k}  Planning: {short}"
                 if step == 0:
-                    first = tile_text(frames[0, i].numpy(), line1, "pushing ...", f_big, f_small)
-                    emit(i, first, pan_pred, [f"{k}  Planning with the {name}", "same start and goal every time"],
-                         [f_banner, f_banner2], args.banner)
-                for s in range(0, frames.shape[0], args.stride):
-                    emit(i, tile_text(frames[s, i].numpy(), line1, f"push {step + 1}, pushing ...", f_big, f_small), pan_pred)
+                    emit(ws[i], tile_text(frames[0, i].numpy(), line1, "pushing ...", f_big, f_small), pan_pred,
+                         [f"{k}  Planning with the {name}", "same start and goal every time"], [f_banner, f_banner2], args.banner)
+                for s in range(0, frames.shape[0], st):
+                    emit(ws[i], tile_text(frames[s, i].numpy(), line1, f"push {step + 1}, pushing ...", f_big, f_small), pan_pred)
                 status = ("reached the goal" if dist[i] < args.success_radius else
                           "fell off the table" if off[i] else "out of the arm's reach" if oor[i]
                           else f"{100 * dist[i]:.1f} cm from the goal")
                 last_cam[i] = tile_text(frames[-1, i].numpy(), line1, f"push {step + 1}: {status}", f_big, f_small)
                 last_pan[i] = pan_out
-                emit(i, last_cam[i], pan_out, times=args.hold)
+                emit(ws[i], last_cam[i], pan_out, times=args.hold)
             print(f"{short:22s} push {step + 1}: dist to goal (cm) " + " ".join(f"{100 * d:5.1f}" for d in dist.tolist()), flush=True)
             if done.all():
                 break
@@ -473,15 +514,20 @@ def main():
             else:
                 res = f"not reached, {100 * dist[i]:.1f} cm away after {args.max_pushes} pushes"
             outcomes[i].append((short, res))
-            emit(i, last_cam[i], last_pan[i], times=args.hold)
-    for i in range(n):
-        lines = ["This environment, three latents:"] + [f"{s}: {r}" for s, r in outcomes[i]]
-        emit(i, last_cam[i], last_pan[i], lines, [f_banner, f_banner2, f_banner2, f_banner2], 3 * args.banner)
-        writers[i].close()
+            lines = [f"{short}: {res}"]
+            fonts = [f_banner2]
+            if tag == "fit16":
+                lines = ["This environment, three latents:"] + [f"{s}: {r}" for s, r in outcomes[i]]
+                fonts = [f_banner, f_banner2, f_banner2, f_banner2]
+            emit(ws[i], last_cam[i], last_pan[i], lines, fonts, args.card)
+            ws[i].close()
+        state["done"].append(f"plan_{tag}")
+        state["outcomes"] = outcomes
+        torch.save(state, state_path)
     env.close()
     for i in range(n):
         print(f"env{i}: " + "; ".join(f"{s}: {r}" for s, r in outcomes[i]))
-    print(f"videos: {out}/mpc_flow_env0..{n - 1}.mp4  ({(time.time() - t_start) / 60:.1f} min)")
+    print(f"clips: {out}/{{probe,plan_mean,plan_fit4,plan_fit16}}_env0..{n - 1}.mp4  ({(time.time() - t_start) / 60:.1f} min)")
 
 
 if __name__ == "__main__":
