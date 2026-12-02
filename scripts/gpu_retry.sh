@@ -6,7 +6,7 @@ ROOT="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"  # sbatch runs a s
 cd "$ROOT"
 source ~/miniconda3/etc/profile.d/conda.sh && conda activate "${CONDA_ENV:-lpwm}"
 host=$(hostname -s)
-if ! python -c 'import torch; torch.zeros(1, device="cuda")' >/dev/null 2>&1; then
+if ! timeout 180 python -c 'import torch; torch.zeros(1, device="cuda")' >/dev/null 2>&1; then  # a hang counts as broken
   echo "BADNODE $host (hop ${HOPS:-0}, excluded: ${EXCLUDE:-none})"
   if [ "${HOPS:-0}" -ge 6 ]; then echo "giving up"; exit 1; fi
   EX="${EXCLUDE:+$EXCLUDE,}$host"
