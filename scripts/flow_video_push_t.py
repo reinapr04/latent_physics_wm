@@ -6,8 +6,8 @@ the T's points as the model sees them, on 5 cm graph paper. Blue is the T now, o
 model expects it after the push (with the predicted point flow), green is where it actually went
 (drawn once the push is over). After every probe the latent is refitted on the probes so far.
 
-The first --probes-shown probes are shown in motion, the rest as outcome stills, so a clip runs
-about 20 s. After probing, --test-pushes more pushes are executed (not shown, and after the probes
+The first --probes-shown probes are shown in motion, the rest as outcome stills (or, with
+--ff-seconds, in fast-forwarded motion), so a clip runs about 20 s. After probing, --test-pushes more pushes are executed (not shown, and after the probes
 so the probes stay those of the evaluation) and stored; every probe's caption gives the error of
 the latent fitted so far on those held-out pushes next to the mean latent's, and a closing card
 gives the two numbers.
@@ -179,6 +179,8 @@ def main():
                     help="held-out pushes for the error numbers (after probing, not shown); scored on those that moved the T")
     ap.add_argument("--fit-steps", type=int, default=200)
     ap.add_argument("--probe-seconds", type=float, default=2.6, help="video seconds per probe shown in motion")
+    ap.add_argument("--ff-seconds", type=float, default=0.0,
+                    help="if > 0, the fast-forwarded probes are also shown in motion, this many video seconds each")
     ap.add_argument("--probe-hold", type=int, default=14, help="frames showing the outcome of a probe in motion")
     ap.add_argument("--ff-hold", type=int, default=12, help="frames per fast-forwarded probe (outcome still)")
     ap.add_argument("--banner", type=int, default=30, help="frames of the opening banner")
@@ -259,10 +261,11 @@ def main():
         pred = predicted_cloud(model, cloud, a, zs[-1])
         actual = cloud @ R.transpose(-1, -2) + t[:, None]
         shown = j < args.probes_shown
-        st = stride_for(frames.shape[0], args.probe_seconds)
+        st = stride_for(frames.shape[0], args.probe_seconds if shown else max(args.ff_seconds, 1e-3))
+        moving = shown or args.ff_seconds > 0
         rec.append([dict(cl=cloud[i].cpu().numpy(), af=a[i].cpu().numpy(), pf=pred[i].cpu().numpy(),
                          ac=actual[i].cpu().numpy(), p0=p0[i, :2].cpu(), p1=p1[i, :2].cpu(), not_made=bool(not_made[i]),
-                         cams=[frames[s, k].numpy() for s in range(0, frames.shape[0], st)] if shown else [],
+                         cams=[frames[s, k].numpy() for s in range(0, frames.shape[0], st)] if moving else [],
                          last=frames[-1, k].numpy()) for k, i in enumerate(ids)])
         zs.append(fit_latent(j + 1))
         print(f"probe {j + 1:2d} done", flush=True)
@@ -321,7 +324,7 @@ def main():
                       f"this T: mass {phys['mass'][i]:.2f} kg, friction {phys['static_friction'][i]:.2f}"
                       f"/{phys['dynamic_friction'][i]:.2f}",
                       "(the model is never told these values)"], [f_banner, f_banner2, f_banner2], args.banner)
-            if shown:
+            if r["cams"]:
                 pan_pred = panel.render(win, r["cl"], r["af"], r["pf"], None, title, held)
                 for cam in r["cams"]:
                     emit(tile_text(cam, line1, "pushing ...", f_big, f_small), pan_pred)
