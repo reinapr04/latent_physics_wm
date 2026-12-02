@@ -111,6 +111,7 @@ class PushTPrimitiveConfig:
     max_pushes: int = 10  # truncate after this many primitives
     record_frames: bool = False  # store env.render() for every control step in info["push"]["frames"]
     record_envs: Optional[int] = None  # only keep the first record_envs envs' frames (None = all)
+    record_env_ids: Optional[tuple] = None  # only keep these envs' frames (overrides record_envs)
 
 
 def _yaw(q):
@@ -358,7 +359,9 @@ class PushTPrimitiveWrapper(gym.Wrapper):
             rec["contact_force"].append(u.pusher_contact_force.clone())
             rec["force_along_dir"].append((u.pusher_contact_force * d3).sum(dim=1))
             if cfg.record_frames:
-                frames.append(u.render()[: cfg.record_envs].cpu())
+                img = u.render()
+                img = img[list(cfg.record_env_ids)] if cfg.record_env_ids is not None else img[: cfg.record_envs]
+                frames.append(img.cpu())
 
         # one full env step (holding the target) to compute the observation, reward and info
         obs, reward, terminated, truncated, info = u.step(self._low_level_action(target))
