@@ -44,7 +44,7 @@ from dynamics_model.geometry import observed_cloud
 from dynamics_model.latent_inference import infer_latents
 from dynamics_model.model import DynamicsModel, Ensemble
 from env import PushPrimitiveConfig, make_push_env
-from env.demo_push_primitive import _font, annotate, grid
+from env.demo_push_primitive import ProbeRecorder, _font, annotate, grid
 from policy.mpc import ActionSampler, ProbeSampler, block_position, imagine_next_cloud, random_shooting_mpc
 from train_dynamics import TEST_SEED, Config, make_physics_pool, run_rollout
 
@@ -97,7 +97,12 @@ def main():
     ap.add_argument("--uniform-fraction", type=float, default=0.1, help="share of MPC candidates placed anywhere")
     ap.add_argument("--conditions", nargs="+", default=["mean", "fitted", "fitted_N"])
     ap.add_argument("--video-envs", type=int, default=16, help="envs rendered to video per condition (0 = no video)")
+    ap.add_argument("--video-env-ids", type=int, nargs="+", default=None,
+                    help="draw only these envs, in one row (default: the first --video-envs envs, as a grid)")
     ap.add_argument("--video-stride", type=int, default=2, help="keep every n-th control step in the video")
+    ap.add_argument("--probe-video-stride", type=int, default=None,
+                    help="same, for the probe pushes (default: 2 x --video-stride, i.e. shown at 2x speed)")
+    ap.add_argument("--probes-only", action="store_true", help="stop after the probe pushes (and their video)")
     ap.add_argument("--out", default=None, help="default: <checkpoint dir>/mpc_eval.json")
     args = ap.parse_args()
     t_start = time.time()
@@ -107,7 +112,9 @@ def main():
 
     cfg = Config(seed=args.seed, num_envs=args.num_envs, pool_size=args.num_envs)
     pool, pool_t = make_physics_pool(cfg)  # same ranges as training, unseen seed
-    n_vid = min(args.video_envs, args.num_envs)
+    vid_ids = args.video_env_ids or list(range(min(args.video_envs, args.num_envs)))
+    vid_cols = len(vid_ids) if args.video_env_ids else math.ceil(math.sqrt(len(vid_ids)))
+    n_vid = max(vid_ids) + 1 if vid_ids and args.video_envs else 0  # frames are recorded for envs 0..n_vid-1
     render_kw = dict(render_mode="rgb_array", human_render_camera_configs=dict(
         width=TILE, height=TILE, pose=sapien_utils.look_at([0.45, 0.45, 0.6], [0.05, 0.0, 0.0]))) if n_vid else {}
     env = make_push_env(num_envs=cfg.num_envs, obs_mode="pointcloud",
@@ -124,7 +131,23 @@ def main():
     buf = TransitionBuffer(val_fraction=0.0, seed=args.seed)
     probe = ProbeSampler()
     cfg.pushes_per_rollout = n_probe
-    stats = run_rollout(env, cfg, pool, pool_t, np.arange(n), lambda c, i, g: probe(c, 1)[:, 0], buf, 0)
+    torch.manual_seed(args.seed)  # reproducible probes
+    font = _font(10)
+    probe_env = env
+    if n_vid:
+        # probe pushes go to their own video (untinted); each condition's video starts with
+        # the probes its latent was fitted on. run_rollout gives env i the physics pool[i].
+        env.cfg.record_frames = True
+        phys_probe = {"mass": pool_t[:, 0], "static_friction": pool_t[:, 1], "dynamic_friction": pool_t[:, 2]}
+        probe_env = ProbeRecorder(env, out.parent / "mpc_probes.mp4", n_vid, n_probe, phys_probe,
+                                  args.probe_video_stride or 2 * args.video_stride, font, vid_ids, vid_cols)
+    stats = run_rollout(probe_env, cfg, pool, pool_t, np.arange(n), lambda c, i, g: probe(c, 1)[:, 0], buf, 0)
+    if n_vid:
+        probe_env.close()
+    if args.probes_only:  # e.g. to re-render the probe video; probes are seeded, so they repeat exactly
+        print(f"probes only: saved {out.parent / probe_env.path.name if n_vid else '(no video)'}", flush=True)
+        env.close()
+        return
     data = buf.tensors(dev)
     env_of = data["setting"]
     print(f"kept {len(env_of)} probe transitions (contact rate {stats['contact_rate']:.2f})", flush=True)
@@ -150,7 +173,7 @@ def main():
             raise ValueError(f"unknown condition {c}")
 
     # ---------------------------------------------------------------- 3. MPC episodes
-    env.cfg.record_frames = bool(n_vid)  # frames for the episodes only, not the probes
+    env.cfg.record_frames = bool(n_vid)
     sampler = ActionSampler(uniform_fraction=args.uniform_fraction, force=(cfg.min_force, cfg.max_force),
                             duration=(cfg.min_duration, cfg.max_duration))
     # a push in the air above the far corner: keeps finished envs still while the others push
@@ -161,8 +184,8 @@ def main():
     goal_cpu = random_goals(start_xy, args.goal_dist, gen)
     goal = goal_cpu.to(dev)
     phys = {k: v.cpu() for k, v in u.block_physics.items()}
-    font = _font(10)
-    results, curves, pred_errs = {}, {}, {}
+    n_probes_used = {"mean": 0, "fitted": args.probe_pushes, "fitted_N": args.oracle_pushes}
+    results, curves, pred_errs, per_env = {}, {}, {}, {}
     for c in args.conditions:
         torch.manual_seed(args.seed)  # same MPC randomness for every condition
         # no reconfigure: the physics stay
@@ -176,6 +199,7 @@ def main():
         if n_vid:
             import imageio
             writer = imageio.get_writer(str(out.parent / f"mpc_{c}.mp4"), fps=25, macro_block_size=8)
+            probe_env.copy_probes(writer, n_probes_used[c])
         t0 = time.time()
         for step in range(args.max_pushes):
             cloud, _ = observed_cloud(obs, cfg.n_in, cfg.table_points)
@@ -199,7 +223,7 @@ def main():
             curve.append(100 * dist[~off].mean().item() if (~off).any() else float("nan"))
             if writer is not None:
                 pred_d = 100 * (pred_xy - goal).norm(dim=1)
-                for i in range(n_vid):
+                for i in vid_ids:
                     if not was_done[i]:
                         moved = 100 * (p[i, :2] - p_before[i]).norm()
                         status[i] = (f"push {step + 1}: {100 * dist_before[i]:.1f} -> pred {pred_d[i]:.1f}"
@@ -212,8 +236,8 @@ def main():
                     tiles = [annotate(frames[s, i].numpy(), [
                         f"env{i} {c}  {phys['mass'][i]:.2f}kg mu {phys['static_friction'][i]:.2f}"
                         f"/{phys['dynamic_friction'][i]:.2f}", status[i][0]], status[i][1], font)
-                        for i in range(n_vid)]
-                    writer.append_data(grid(tiles, math.ceil(math.sqrt(n_vid))))
+                        for i in vid_ids]
+                    writer.append_data(grid(tiles, vid_cols))
             if done.all():
                 break
         if writer is not None:
@@ -233,6 +257,7 @@ def main():
             "prediction_err_cm": 100 * pred_errs[c].mean().item(),  # predicted vs actual block xy, per push
         }
         curves[c] = curve
+        per_env[c] = {"success": reached.tolist(), "pushes": pushes_used.tolist(), "final_dist_cm": (100 * dist).tolist()}
         print(f"  {c}: {time.time() - t0:.0f} s, success {results[c]['success']:.0%}", flush=True)
     env.close()
 
@@ -252,7 +277,8 @@ def main():
         print("\nvideos: " + ", ".join(str(out.parent / f"mpc_{c}.mp4") for c in args.conditions))
 
     out.write_text(json.dumps({"args": vars(args), "checkpoints": files, "start_to_goal_cm": d0.mean().item(),
-                               "results": results, "distance_curves_cm": curves}, indent=2))
+                               "results": results, "distance_curves_cm": curves,
+                               "per_env": per_env}, indent=2))
     print(f"\nsaved {out}  ({(time.time() - t_start) / 60:.1f} min)")
 
 

@@ -37,11 +37,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from mani_skill.utils import sapien_utils
 
 from dynamics_model.data import TransitionBuffer
 from dynamics_model.geometry import observed_cloud
 from dynamics_model.latent_inference import infer_latents
-from env.demo_push_primitive import _font, annotate, grid
+from env.demo_push_primitive import ProbeRecorder, _font, annotate, grid
 from env.push_t import WORKSPACE, PushTPrimitiveConfig, make_push_t_env
 from env.push_t.env import TEE_HALF_THICKNESS
 from env.push_t.reward import (DP_SUCCESS_COVERAGE, MANISKILL_SUCCESS_COVERAGE, coverage, keypoint_distance,
@@ -117,7 +118,12 @@ def main():
     ap.add_argument("--uniform-fraction", type=float, default=0.1, help="share of MPC candidates placed anywhere")
     ap.add_argument("--conditions", nargs="+", default=["mean", "fitted", "fitted_N"])
     ap.add_argument("--video-envs", type=int, default=16, help="envs rendered to video per condition (0 = no video)")
+    ap.add_argument("--video-env-ids", type=int, nargs="+", default=None,
+                    help="draw only these envs, in one row (default: the first --video-envs envs, as a grid)")
     ap.add_argument("--video-stride", type=int, default=3, help="keep every n-th control step in the video")
+    ap.add_argument("--probe-video-stride", type=int, default=None,
+                    help="same, for the probe pushes (default: 2 x --video-stride, i.e. shown at 2x speed)")
+    ap.add_argument("--probes-only", action="store_true", help="stop after the probe pushes (and their video)")
     ap.add_argument("--out", default=None, help="default: <checkpoint dir>/mpc_eval_push_t.json")
     args = ap.parse_args()
     t_start = time.time()
@@ -130,8 +136,12 @@ def main():
     task = task_spec("push_t")
     pool, pool_t = make_physics_pool(cfg)  # same ranges as training, unseen seed
     n = cfg.num_envs
-    n_vid = min(args.video_envs, n)
-    render_kw = dict(render_mode="rgb_array", human_render_camera_configs=dict(width=TILE, height=TILE)) if n_vid else {}
+    vid_ids = args.video_env_ids or list(range(min(args.video_envs, n)))
+    vid_cols = len(vid_ids) if args.video_env_ids else math.ceil(math.sqrt(len(vid_ids)))
+    n_vid = max(vid_ids) + 1 if vid_ids and args.video_envs else 0  # frames are recorded for envs 0..n_vid-1
+    # the point-cloud camera's view (frames the T workspace; the parked robot is out of the way)
+    render_kw = dict(render_mode="rgb_array", human_render_camera_configs=dict(
+        width=TILE, height=TILE, pose=sapien_utils.look_at([0.3, 0.2, 0.6], [-0.15, -0.05, 0.0]))) if n_vid else {}
     env = make_push_t_env(num_envs=n, obs_mode="pointcloud", push_config=PushTPrimitiveConfig(record_envs=n_vid),
                           **render_kw)
     u = env.unwrapped
@@ -143,11 +153,26 @@ def main():
     n_probe = max(args.probe_pushes, args.oracle_pushes if "fitted_N" in args.conditions else 0)
     print(f"probing: {n_probe} pushes in each of {n} new environments ...", flush=True)
     buf = TransitionBuffer(val_fraction=0.0, seed=args.seed)
+    torch.manual_seed(args.seed)  # reproducible probes
+    font = _font(10)
+    probe_env = env
+    if n_vid:
+        # physics of the pool entries the probe rollout will give each env (run_rollout sets env i to pool[i])
+        phys = {"mass": pool_t[:, 0], "static_friction": pool_t[:, 1], "dynamic_friction": pool_t[:, 2]}
+        env.cfg.record_frames = True
+        probe_env = ProbeRecorder(env, out.parent / "mpc_push_t_probes.mp4", n_vid, n_probe, phys,
+                                  args.probe_video_stride or 2 * args.video_stride, font, vid_ids, vid_cols)
     probe = ProbeSampler(height=task.height, force=(cfg.min_force, cfg.max_force),
                          duration=(cfg.min_duration, cfg.max_duration), lateral=0.03,
                          middle=(-0.15, -0.05), near_middle=0.08, line_width=task.line_width)
-    stats = run_rollout(env, replace(cfg, pushes_per_rollout=n_probe), pool, pool_t, np.arange(n),
+    stats = run_rollout(probe_env, replace(cfg, pushes_per_rollout=n_probe), pool, pool_t, np.arange(n),
                         lambda c, i, g: probe(c, 1)[:, 0], buf, 0)
+    if n_vid:
+        probe_env.close()
+    if args.probes_only:  # e.g. to re-render the probe video; probes are seeded, so they repeat exactly
+        print(f"probes only: saved {out.parent / probe_env.path.name if n_vid else '(no video)'}", flush=True)
+        env.close()
+        return
     data = buf.tensors(dev)
     env_of = data["setting"]
     print(f"kept {len(env_of)} probe transitions (contact rate {stats['contact_rate']:.2f}, "
@@ -185,8 +210,8 @@ def main():
     start = tee_pose(u).cpu()
     goal = torch.cat([u.goal_tee.pose.p[:, :2], u.goal_yaw[:, None]], 1).clone()
     phys = {k: v.cpu() for k, v in u.tee_physics.items()}
-    font = _font(10)
-    results, curves = {}, {}
+    n_probes_used = {"mean": 0, "fitted": args.probe_pushes, "fitted_N": args.oracle_pushes}
+    results, curves, per_env = {}, {}, {}
     for c in args.conditions:
         torch.manual_seed(args.seed)  # same MPC randomness for every condition
         obs, _ = env.reset(seed=args.seed, options={"tee_pose": start})
@@ -200,6 +225,8 @@ def main():
         if n_vid:
             import imageio
             writer = imageio.get_writer(str(out.parent / f"mpc_push_t_{c}.mp4"), fps=25, macro_block_size=8)
+            # start with the probe pushes this condition's latent was fitted on (untinted)
+            probe_env.copy_probes(writer, n_probes_used[c])
         t0 = time.time()
         for step in range(args.max_pushes):
             cloud, _ = observed_cloud(obs, cfg.n_in, cfg.table_points, WORKSPACE)
@@ -224,7 +251,7 @@ def main():
             done |= newly
             curve.append(cov.mean().item())
             if writer is not None:
-                for i in range(n_vid):
+                for i in vid_ids:
                     if not was_done[i]:
                         status[i] = (f"push {step + 1}: cov {100 * cov_before[i]:.0f}% -> pred {100 * pred_cov[i]:.0f}%"
                                      f" / got {100 * cov[i]:.0f}%",
@@ -236,8 +263,8 @@ def main():
                     tiles = [annotate(frames[s, i].numpy(), [
                         f"env{i} {c}  {phys['mass'][i]:.2f}kg mu {phys['static_friction'][i]:.2f}"
                         f"/{phys['dynamic_friction'][i]:.2f}", status[i][0]], status[i][1], font)
-                        for i in range(n_vid)]
-                    writer.append_data(grid(tiles, math.ceil(math.sqrt(n_vid))))
+                        for i in vid_ids]
+                    writer.append_data(grid(tiles, vid_cols))
             print(f"    {c} push {step + 1}: mean coverage {cov.mean():.2f}, success {done.float().mean():.0%}",
                   flush=True)
             if done.all():
@@ -259,6 +286,8 @@ def main():
             "coverage_pred_err": torch.cat(cov_errs).mean().item(),
         }
         curves[c] = curve
+        per_env[c] = {"success": success.tolist(), "pushes": pushes_used.tolist(),
+                      "final_coverage": cov.tolist(), "best_coverage": best_cov.tolist()}
         print(f"  {c}: {time.time() - t0:.0f} s, success {results[c]['success_dp_0.95']:.0%}", flush=True)
     env.close()
 
@@ -276,7 +305,8 @@ def main():
     if n_vid:
         print("\nvideos: " + ", ".join(str(out.parent / f"mpc_push_t_{c}.mp4") for c in args.conditions))
     out.write_text(json.dumps({"args": vars(args), "checkpoints": files, "start_coverage": cov0.mean().item(),
-                               "results": results, "coverage_curves": curves}, indent=2))
+                               "results": results, "coverage_curves": curves, "per_env": per_env,
+                               "physics": {k: v.tolist() for k, v in phys.items()}}, indent=2))
     print(f"\nsaved {out}  ({(time.time() - t_start) / 60:.1f} min)")
 
 

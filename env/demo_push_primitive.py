@@ -80,6 +80,70 @@ def annotate(frame, header, live, font):
     return np.asarray(img.convert("RGB"))
 
 
+def red_filter(frame, strength=0.3):
+    """Light red tint (marks probe pushes in the videos): blend the frame with red."""
+    red = np.array([255, 70, 70], dtype=np.float32)
+    return (frame.astype(np.float32) * (1 - strength) + red * strength).clip(0, 255).astype(np.uint8)
+
+
+def soften_strong_red(frame, strength=0.3):
+    """Frames written with the earlier, strong red filter (R = 0.35 lum + 165, G = B = 0.45 lum)
+    -> grayscale (lum recovered from G) with a light red tint. The original colors are lost."""
+    lum = (frame[..., 1].astype(np.float32) / 0.45).clip(0, 255)
+    return red_filter(np.stack([lum] * 3, -1).astype(np.uint8), strength)
+
+
+class ProbeRecorder:
+    """Wraps a push env while probing (eval_mpc*.py): every push's recorded frames
+    (info["push"]["frames"]) go straight to a video on disk, labelled, and the
+    frame count after each push is kept in `bounds`, so each condition's video can start with
+    exactly the probes its latent was fitted on. phys: {"mass", "static_friction",
+    "dynamic_friction"} -> (num_envs,) values for the labels."""
+
+    def __init__(self, env, path, n_vid, n_probe, phys, stride, font, ids=None, cols=None):
+        """n_vid: frames are recorded for envs 0..n_vid-1; ids: which of them to draw (default
+        all), as a grid with `cols` columns (default ~square)."""
+        import imageio
+        self.env, self.n_probe, self.phys, self.stride, self.font = env, n_probe, phys, stride, font
+        self.ids = list(range(n_vid)) if ids is None else list(ids)
+        self.cols = cols or math.ceil(math.sqrt(len(self.ids)))
+        self.path = path
+        self.writer = imageio.get_writer(str(path), fps=25, macro_block_size=8)
+        self.bounds = [0]  # frames written after 0, 1, 2, ... probes
+
+    def __getattr__(self, name):
+        return getattr(self.env, name)
+
+    def step(self, action):
+        out = self.env.step(action)
+        frames = out[-1]["push"].pop("frames", None)
+        k, n = len(self.bounds), self.bounds[-1]
+        if frames is not None:
+            p = self.phys
+            for s in range(0, frames.shape[0], self.stride):
+                tiles = [annotate(frames[s, i].numpy(), [
+                    f"env{i}  {p['mass'][i]:.2f}kg mu {p['static_friction'][i]:.2f}/{p['dynamic_friction'][i]:.2f}",
+                    f"PROBE push {k}/{self.n_probe}"], "fitting the latent", self.font) for i in self.ids]
+                self.writer.append_data(grid(tiles, self.cols))
+                n += 1
+        self.bounds.append(n)
+        return out
+
+    def close(self):
+        self.writer.close()
+
+    def copy_probes(self, writer, n_probes):
+        """Append the frames of the first n_probes probes to another video writer."""
+        import imageio
+        n_frames = self.bounds[min(n_probes, len(self.bounds) - 1)]
+        if n_frames == 0:
+            return
+        for j, f in enumerate(imageio.get_reader(str(self.path))):
+            if j >= n_frames:
+                break
+            writer.append_data(f)
+
+
 def grid(tiles, cols):
     rows = math.ceil(len(tiles) / cols)
     h, w, _ = tiles[0].shape
