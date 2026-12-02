@@ -6,7 +6,10 @@ now, orange is where the model expects it after the push (with the predicted poi
 green is where it actually went (drawn once the push is over). Four phases, announced by banners:
   1. probing: --probes pushes; after every probe the latent is refitted on the probes so far, so
      the orange prediction closes in on the green outcome (probes after --probes-fitted are
-     fast-forwarded)
+     fast-forwarded). A bar chart under the map tracks the prediction error of every probe, grey
+     with the mean latent vs. orange with the latent fitted on the probes so far. Probes use a
+     gentler force range than the evaluation and point towards the middle of the table; an object
+     that still ends up out of reach is re-centred before the next probe.
   2. planning with the mean latent (no adaptation): push the object to a goal with MPC
   3. planning with the latent fitted on --probes-fitted probes (4)
   4. planning with the latent fitted on all probes (16)
@@ -21,6 +24,7 @@ Outputs (in --out): mpc_flow_env<i>.mp4 for every environment (1024 x 512 px).
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 import time
 import warnings
@@ -67,16 +71,27 @@ class MapPanel:
         self.fig = plt.figure(figsize=(size / dpi, size / dpi), dpi=dpi)
         self.fig.patch.set_facecolor(PAPER)
         self.ax = self.fig.add_axes([0.03, 0.10, 0.94, 0.74])
+        self.ax_bar = self.fig.add_axes([0.12, 0.10, 0.85, 0.17])
         self.title = self.fig.text(0.04, 0.955, "", fontsize=11.5, fontweight="bold", color=C["ink"], va="top")
         self.sub = self.fig.text(0.04, 0.9, "", fontsize=9.5, color="#44506A", va="top")
         self.rng = np.random.default_rng(0)
 
-    def render(self, window, goal, goal_radius, cloud, action, pred, actual, title, sub, max_arrows=12):
+    def render(self, window, goal, goal_radius, cloud, action, pred, actual, title, sub, bars=None, bar_total=16,
+               max_arrows=12):
         """cloud, pred, actual: (N, 3) world, corresponded by index (actual may be None); action (7,)
-        world; window = (cx, cy, half). Returns (size, size, 3) uint8."""
+        world; window = (cx, cy, half). bars = (errors with the mean latent, errors with the latent so
+        far) in cm per probe done so far: draws the bar chart under the map. Returns (size, size, 3)."""
         ax = self.ax
         ax.cla()
         ax.set_facecolor(PAPER)
+        if bars is None:
+            self.ax_bar.set_visible(False)
+            ax.set_position([0.03, 0.10, 0.94, 0.74])
+        else:
+            ax.set_position([0.03, 0.36, 0.94, 0.50])
+            self.ax_bar.set_visible(True)
+            self.ax_bar.set_position([0.12, 0.10, 0.85, 0.17])
+            self._bars(*bars, total=bar_total)
         cx, cy, half = window
         raised = cloud[:, 2] > TABLE_Z
         table = cloud[~raised]
@@ -128,6 +143,30 @@ class MapPanel:
         return img
 
 
+def _bars_impl(self, em, ef, total):
+    ax = self.ax_bar
+    ax.cla()
+    ax.set_facecolor(PAPER)
+    x = np.arange(1, len(em) + 1)
+    ax.bar(x - 0.2, em, width=0.38, color="#B8B3A8", linewidth=0)
+    xf = np.array([i + 1 for i, v in enumerate(ef) if v is not None])
+    vf = [v for v in ef if v is not None]
+    if len(xf):
+        ax.bar(xf + 0.2, vf, width=0.38, color=C["pred"], linewidth=0)
+    ax.set_xlim(0.3, total + 0.7)
+    ax.set_xticks([1, 4, 8, 12, 16] if total >= 16 else list(range(1, total + 1)))
+    ax.set_ylim(0, max(3.0, 1.15 * max(list(em) + vf)) if len(em) else 3.0)
+    ax.tick_params(labelsize=7.5, length=2)
+    ax.set_ylabel("error (cm)", fontsize=8, labelpad=2)
+    ax.set_title("prediction error per probe:  grey = mean latent,  orange = latent fitted on the probes so far",
+                 fontsize=7.3, loc="left", color="#44506A", pad=3)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+
+MapPanel._bars = _bars_impl
+
+
 def tile_text(frame, line1, line2, f1, f2):
     """Two lines of text on a translucent band at the top of a camera frame."""
     img = Image.fromarray(frame).convert("RGBA")
@@ -161,6 +200,10 @@ def main():
     ap.add_argument("--seed", type=int, default=TEST_SEED)
     ap.add_argument("--probes", type=int, default=16, help="probing pushes per environment")
     ap.add_argument("--probes-fitted", type=int, default=4, help="probes of the 'fitted' condition; later probes are fast-forwarded")
+    ap.add_argument("--probe-force-max", type=float, default=None,
+                    help="N; gentler than the evaluation so the object stays in reach (default: ball 2.0, block 3.0)")
+    ap.add_argument("--reach", type=float, nargs=2, default=(0.28, 0.32),
+                    help="m; an object beyond |x|, |y| (or off the table) after a probe is re-centred before the next")
     ap.add_argument("--fit-steps", type=int, default=200)
     ap.add_argument("--max-pushes", type=int, default=6, help="MPC pushes per planning episode")
     ap.add_argument("--samples", type=int, default=1024)
@@ -230,9 +273,12 @@ def main():
         return torch.eye(3, device=dev).expand(n, 3, 3), p1 - p0
 
     # ---------------------------------------------------------------- 1. probing
-    probe = ProbeSampler(shape=task.shape, height=task.probe_height, force=(0.3, cfg.max_force),
-                         duration=(cfg.min_duration + 0.1, cfg.max_duration))
+    f_max = args.probe_force_max or (2.0 if task.shape == "sphere" else min(3.0, cfg.max_force))
+    probe = ProbeSampler(shape=task.shape, height=task.probe_height, force=(0.3, f_max),
+                         duration=(cfg.min_duration + 0.1, cfg.max_duration), direction_noise=math.pi / 4)
     z_sofar, z_fitted = z_mean_n, {}
+    hist_mean, hist_fit = [[] for _ in range(n)], [[] for _ in range(n)]  # per-probe errors, cm
+    middle = torch.tensor([0.05, 0.0])
     print(f"probing: {args.probes} pushes per environment ...", flush=True)
     for j in range(args.probes):
         obs, _ = split_obs(obs, env)
@@ -241,7 +287,9 @@ def main():
         a = probe(cloud, 1)[:, 0]
         with torch.no_grad():
             pred = imagine_next_cloud(model, cloud, a, z_sofar)
+            pred_mean = imagine_next_cloud(model, cloud, a, z_mean_n)
         pred_xy = block_position(pred, task.half_size)[:, :2]
+        pred_xy_mean = block_position(pred_mean, task.half_size)[:, :2]
         p0, q0 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
         obs, _, _, _, info = env.step(a)
         p1, q1 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
@@ -254,6 +302,8 @@ def main():
                 action=a[keep], physics=pool_t[ids_t][keep], made_contact=info["push"]["made_contact"][keep])
         actual = cloud @ R.transpose(-1, -2) + t[:, None]
         err = (pred_xy - p1[:, :2]).norm(dim=1)
+        err_mean = (pred_xy_mean - p1[:, :2]).norm(dim=1)
+        stray = (p1[:, 2] < 0) | (p1[:, 0].abs() > args.reach[0]) | (p1[:, 1].abs() > args.reach[1])
         cl, af, pf, ac = (x.cpu().numpy() for x in (cloud, a, pred, actual))
         frames = info["push"]["frames"]  # (steps, n, H, W, 3)
         fast = j >= args.probes_fitted
@@ -263,9 +313,14 @@ def main():
             c = (p0[i, :2] + p1[i, :2]).cpu() / 2
             win = (float(c[0]), float(c[1]), max(0.16, 0.6 * float((p1[i, :2] - p0[i, :2]).norm()) + 0.05))
             title = f"Probe {j + 1} of {args.probes}" + ("  (fast forward)" if fast else "")
-            pan_pred = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], None, title, f"prediction with the {with_z}")
+            before = (list(hist_mean[i]), list(hist_fit[i]))
+            pan_pred = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], None, title,
+                                    f"prediction with the {with_z}", bars=before, bar_total=args.probes)
+            hist_mean[i].append(100 * float(err_mean[i]))
+            hist_fit[i].append(100 * float(err[i]) if j else None)
             pan_out = panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], ac[i], title,
-                                   f"prediction error {100 * err[i]:.1f} cm")
+                                   f"prediction error {100 * err[i]:.1f} cm" + (f"  (mean latent: {100 * err_mean[i]:.1f} cm)" if j else ""),
+                                   bars=(hist_mean[i], hist_fit[i]), bar_total=args.probes)
             line1 = f"1  Probing  -  push {j + 1} of {args.probes}"
             if j == 0:
                 first = tile_text(frames[0, i].numpy(), line1, "pushing ...", f_big, f_small)
@@ -276,13 +331,28 @@ def main():
                                           "(the model is never told these values)"], [f_banner, f_banner2, f_banner2], args.banner)
             for s in range(0, frames.shape[0], stride):
                 emit(i, tile_text(frames[s, i].numpy(), line1, "pushing ...", f_big, f_small), pan_pred)
-            emit(i, tile_text(frames[-1, i].numpy(), line1, f"latent refitted on {j + 1} probe{'s' if j else ''}", f_big, f_small),
-                 pan_out, times=hold)
+            note = f"latent refitted on {j + 1} probe{'s' if j else ''}" + ("  -  object out of reach, re-centred" if stray[i] else "")
+            emit(i, tile_text(frames[-1, i].numpy(), line1, note, f_big, f_small), pan_out, times=hold)
+        if stray.any():  # put strayed objects back in the middle of the table (physics unchanged)
+            xy = p1[:, :2].cpu().clone()
+            xy[stray.cpu()] = middle
+            obs, _ = env.reset(seed=args.seed + 1 + j, options={"block_xy": xy, "goal_xy": u.goal_region.pose.p[:, :2].cpu()})
         z_sofar = fit_latent(j + 1)
         if j + 1 == args.probes_fitted:
             z_fitted[args.probes_fitted] = z_sofar
         print(f"probe {j + 1:2d}: prediction error (cm) " + " ".join(f"{100 * e:4.1f}" for e in err.tolist()), flush=True)
     z_fitted[args.probes] = z_sofar
+    late = slice(args.probes_fitted, args.probes)  # probes after the 'fitted' condition's: a held-out-ish comparison
+    for i in range(n):
+        m = float(np.mean(hist_mean[i][late]))
+        f = float(np.mean([v for v in hist_fit[i][late] if v is not None]))
+        last = tile_text(frames[-1, i].numpy(), f"1  Probing done", f"latent fitted on {args.probes} probes", f_big, f_small)
+        emit(i, last, panel.render(win, None, args.success_radius, cl[i], af[i], pf[i], ac[i], f"Probing done",
+                                   "", bars=(hist_mean[i], hist_fit[i]), bar_total=args.probes),
+             [f"Probing done: latent fitted on {args.probes} pushes",
+              f"error on probes {args.probes_fitted + 1}-{args.probes}: {f:.1f} cm with the fitted latent",
+              f"vs {m:.1f} cm with the mean latent"], [f_banner, f_banner2, f_banner2], args.banner + 20)
+        print(f"env{i}: error on probes {args.probes_fitted + 1}-{args.probes}: fitted {f:.1f} cm, mean latent {m:.1f} cm")
     print(f"stored {len(buf)} probe transitions", flush=True)
 
     # ---------------------------------------------------------------- 2. planning, three latents
