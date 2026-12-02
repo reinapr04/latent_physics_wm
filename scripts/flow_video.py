@@ -9,11 +9,16 @@ green is where it actually went (drawn once the push is over). Four phases, anno
      fast-forwarded). A bar chart under the map tracks the prediction error of every probe, grey
      with the mean latent vs. orange with the latent fitted on the probes so far. Probes use a
      gentler force range than the evaluation and point towards the middle of the table; an object
-     that still ends up out of reach is re-centred before the next probe.
+     that still ends up out of the arm's reach is re-centred before the next probe.
   2. planning with the mean latent (no adaptation): push the object to a goal with MPC
   3. planning with the latent fitted on --probes-fitted probes (4)
   4. planning with the latent fitted on all probes (16)
-Phases 2-4 start from the same object position and goal. A closing card sums up the three.
+Phases 2-4 start from the same object position and goal, both where the arm can push in any
+direction; an episode whose object gets out of reach ends there. A closing card sums up the three.
+
+"Out of reach" means the gripper cannot get behind the object for the push it needs (towards the
+middle while probing, towards the goal while planning): measured with scripts/reach_test.py, a
+push makes contact only while its pre-contact point is within about 0.77 m of the arm's base.
 
 Outputs (in --out): mpc_flow_env<i>.mp4 for every environment (1024 x 512 px).
 
@@ -54,7 +59,7 @@ from dynamics_model.latent_inference import infer_latents  # noqa: E402
 from env import PushPrimitiveConfig, get_task, make_push_env  # noqa: E402
 from env.demo_push_primitive import _font  # noqa: E402
 from env.observation import OBS_MODE, split_obs  # noqa: E402
-from eval_mpc import load_model, random_goals  # noqa: E402
+from eval_mpc import load_model  # noqa: E402
 from policy.mpc import ActionSampler, ProbeSampler, block_position, imagine_next_cloud, random_shooting_mpc  # noqa: E402
 from train_dynamics import TEST_SEED, Config, make_physics_pool, task_defaults  # noqa: E402
 
@@ -88,9 +93,9 @@ class MapPanel:
             self.ax_bar.set_visible(False)
             ax.set_position([0.03, 0.10, 0.94, 0.74])
         else:
-            ax.set_position([0.03, 0.36, 0.94, 0.50])
+            ax.set_position([0.03, 0.38, 0.94, 0.48])
             self.ax_bar.set_visible(True)
-            self.ax_bar.set_position([0.12, 0.10, 0.85, 0.17])
+            self.ax_bar.set_position([0.12, 0.145, 0.85, 0.16])
             self._bars(*bars, total=bar_total)
         cx, cy, half = window
         raised = cloud[:, 2] > TABLE_Z
@@ -158,13 +163,45 @@ def _bars_impl(self, em, ef, total):
     ax.set_ylim(0, max(3.0, 1.15 * max(list(em) + vf)) if len(em) else 3.0)
     ax.tick_params(labelsize=7.5, length=2)
     ax.set_ylabel("error (cm)", fontsize=8, labelpad=2)
-    ax.set_title("prediction error per probe:  grey = mean latent,  orange = latent fitted on the probes so far",
-                 fontsize=7.3, loc="left", color="#44506A", pad=3)
+    ax.set_title("error per probe:  grey = mean latent,  orange = latent fitted so far",
+                 fontsize=7, loc="left", color="#44506A", pad=3)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
 
 
 MapPanel._bars = _bars_impl
+
+
+BASE_XY = (-0.615, 0.0)  # m, the arm's base
+R_REACH = 0.77  # m, farthest pre-contact point the gripper reaches (scripts/reach_test.py)
+GRIP = 0.06  # m, pre-contact gap: standoff + pusher radius + margin
+R_ANY = 0.70  # m, object positions the arm can push in any direction (R_REACH - GRIP - object size)
+
+
+def out_of_reach(p, target_xy, half):
+    """(n,) bool: the object (p (n, 3) world) is off the table, or the gripper cannot get behind it
+    for a push towards target_xy (n, 2)."""
+    d = target_xy - p[:, :2]
+    d = d / d.norm(dim=1, keepdim=True).clamp_min(1e-6)
+    q = p[:, :2] - (half + GRIP) * d  # where the fingertips must start
+    base = torch.tensor(BASE_XY, device=p.device)
+    return (p[:, 2] < 0) | ((q - base).norm(dim=1) > R_REACH)
+
+
+def reachable_goals(start_xy, dist_range, gen, y_max=0.18, x_min=-0.25):
+    """Goals within dist_range of the start where the arm can still push in any direction."""
+    base = torch.tensor(BASE_XY)
+    goals = torch.empty_like(start_xy)
+    for i, st in enumerate(start_xy):
+        goals[i] = torch.tensor([0.0, 0.0])
+        for _ in range(500):
+            ang = torch.rand((), generator=gen) * 2 * math.pi
+            d = dist_range[0] + torch.rand((), generator=gen) * (dist_range[1] - dist_range[0])
+            g = st + d * torch.stack([torch.cos(ang), torch.sin(ang)])
+            if g[0] >= x_min and abs(g[1]) <= y_max and (g - base).norm() <= R_ANY:
+                goals[i] = g
+                break
+    return goals
 
 
 def tile_text(frame, line1, line2, f1, f2):
@@ -202,8 +239,6 @@ def main():
     ap.add_argument("--probes-fitted", type=int, default=4, help="probes of the 'fitted' condition; later probes are fast-forwarded")
     ap.add_argument("--probe-force-max", type=float, default=None,
                     help="N; gentler than the evaluation so the object stays in reach (default: ball 2.0, block 3.0)")
-    ap.add_argument("--reach", type=float, nargs=2, default=(0.28, 0.32),
-                    help="m; an object beyond |x|, |y| (or off the table) after a probe is re-centred before the next")
     ap.add_argument("--fit-steps", type=int, default=200)
     ap.add_argument("--max-pushes", type=int, default=6, help="MPC pushes per planning episode")
     ap.add_argument("--samples", type=int, default=1024)
@@ -303,7 +338,7 @@ def main():
         actual = cloud @ R.transpose(-1, -2) + t[:, None]
         err = (pred_xy - p1[:, :2]).norm(dim=1)
         err_mean = (pred_xy_mean - p1[:, :2]).norm(dim=1)
-        stray = (p1[:, 2] < 0) | (p1[:, 0].abs() > args.reach[0]) | (p1[:, 1].abs() > args.reach[1])
+        stray = out_of_reach(p1, middle.to(dev).expand(n, 2), task.half_size)  # can the next probe reach it?
         cl, af, pf, ac = (x.cpu().numpy() for x in (cloud, a, pred, actual))
         frames = info["push"]["frames"]  # (steps, n, H, W, 3)
         fast = j >= args.probes_fitted
@@ -360,8 +395,8 @@ def main():
                             duration=(cfg.min_duration, cfg.max_duration), height=task.push_height, shape=task.shape)
     idle = torch.tensor([-0.25, 0.35, 0.15, 0.0, 1.0, 0.2, 0.3], device=dev)
     gen = torch.Generator().manual_seed(args.seed)
-    start_xy = torch.rand(n, 2, generator=gen) * 0.2 - 0.1
-    goal_cpu = random_goals(start_xy, task.goal_dist, gen)
+    start_xy = torch.stack([torch.rand(n, generator=gen) * 0.18 - 0.24, torch.rand(n, generator=gen) * 0.2 - 0.1], 1)
+    goal_cpu = reachable_goals(start_xy, (task.goal_dist[0], min(task.goal_dist[1], 0.22)), gen)
     goal = goal_cpu.to(dev)
     windows = [(float(c[0]), float(c[1]), max(0.17, 0.6 * float((start_xy[i] - goal_cpu[i]).norm()) + 0.05))
                for i, c in enumerate((start_xy + goal_cpu) / 2)]
@@ -374,6 +409,7 @@ def main():
         torch.manual_seed(args.seed)  # same MPC randomness for every condition
         obs, _ = env.reset(seed=args.seed, options={"block_xy": start_xy, "goal_xy": goal_cpu})
         done = torch.zeros(n, dtype=torch.bool, device=dev)
+        lost = torch.zeros(n, dtype=torch.bool, device=dev)  # episode ended with the object out of reach
         pushes_used = torch.full((n,), args.max_pushes, device=dev)
         for step in range(args.max_pushes):
             obs, _ = split_obs(obs, env)
@@ -391,7 +427,9 @@ def main():
             p1, q1 = u.obj.pose.p.clone(), u.obj.pose.q.clone()
             dist = (p1[:, :2] - goal).norm(dim=1)
             off = p1[:, 2] < 0
-            newly = ~done & ((dist < args.success_radius) | off)
+            oor = out_of_reach(p1, goal, task.half_size)  # can the arm still push it towards the goal?
+            newly = ~done & ((dist < args.success_radius) | oor)
+            lost |= newly & oor & ~(dist < args.success_radius)
             pushes_used[newly] = step + 1
             done |= newly
             R, t = true_motion(p0, q0, p1, q1)
@@ -415,7 +453,8 @@ def main():
                 for s in range(0, frames.shape[0], args.stride):
                     emit(i, tile_text(frames[s, i].numpy(), line1, f"push {step + 1}, pushing ...", f_big, f_small), pan_pred)
                 status = ("reached the goal" if dist[i] < args.success_radius else
-                          "fell off the table" if off[i] else f"{100 * dist[i]:.1f} cm from the goal")
+                          "fell off the table" if off[i] else "out of the arm's reach" if oor[i]
+                          else f"{100 * dist[i]:.1f} cm from the goal")
                 last_cam[i] = tile_text(frames[-1, i].numpy(), line1, f"push {step + 1}: {status}", f_big, f_small)
                 last_pan[i] = pan_out
                 emit(i, last_cam[i], pan_out, times=args.hold)
@@ -427,6 +466,8 @@ def main():
         for i in range(n):
             if p[i, 2] < 0:
                 res = "fell off the table"
+            elif lost[i]:
+                res = f"not reached: out of the arm's reach after {int(pushes_used[i])} push{'es' if pushes_used[i] > 1 else ''}"
             elif dist[i] < args.success_radius:
                 res = f"reached the goal in {int(pushes_used[i])} push{'es' if pushes_used[i] > 1 else ''}"
             else:
