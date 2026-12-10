@@ -2,6 +2,11 @@
 
 MPC on unseen physics settings. **mean**: mean training latent; **fitted, K probes**: latent fitted on K probe pushes.
 
+Checkpoints (5-member ensembles, `member*/model.pt`):
+- Push block: [`runs/block/ensemble_wide/`](runs/block/ensemble_wide/) (PointNet)
+- Roll ball: [`runs/ball/ensemble_wide/`](runs/ball/ensemble_wide/) (PointNet)
+- Push-T: [`runs/push_t_ensemble/`](runs/push_t_ensemble/) (`bicross_transformer`)
+
 ## Push block
 
 ![Push block scene](demos/block_push_v1/block_scene.png)
