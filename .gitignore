@@ -5,3 +5,4 @@ __pycache__/
 runs/
 *.mp4
 !demos/**/*.mp4
+CHANGES.md
