@@ -4,6 +4,8 @@ MPC on unseen physics settings. **mean**: mean training latent; **fitted, K prob
 
 ## Push block
 
+![Push block scene](demos/block_push_v1/block_scene.png)
+
 5-model ensemble, 64 envs, goal 10–25 cm away, up to 10 pushes:
 
 | latent | success (within 2 cm) | success (within 5 cm) | pushes to success | predicted position error |
@@ -34,6 +36,8 @@ Videos:
 - [MPC, fitted latent, 16 envs (`block_push_v1`)](demos/block_push_v1/mpc_fitted_64envs.mp4)
 
 ## Roll ball
+
+![Roll ball scene](demos/roll_ball_v1/roll_ball_scene.png)
 
 Single PointNet, 64 envs, goal 16–18 cm away, up to 10 pushes:
 
