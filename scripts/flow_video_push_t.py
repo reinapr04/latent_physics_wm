@@ -204,7 +204,7 @@ def main():
                               width=TILE, height=TILE, pose=sapien_utils.look_at([0.3, 0.2, 0.6], [-0.15, -0.05, 0.0])))
     u = env.unwrapped
     dev = u.device
-    model, z_mean, files = load_model(args.checkpoint, dev)
+    model, z_mean, files, _ = load_model(args.checkpoint, dev)
     print(f"model: {len(files)} checkpoint(s); clips of envs {ids}", flush=True)
     probe = ProbeSampler(height=task.height, force=(cfg.min_force, cfg.max_force),
                          duration=(cfg.min_duration, cfg.max_duration), lateral=0.03,

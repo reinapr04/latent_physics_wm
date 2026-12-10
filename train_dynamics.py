@@ -1,32 +1,40 @@
 """Model-based RL with on-policy data (Algorithm 1) for learning the latent-conditioned
 push dynamics model.
 
-    Run base policy pi_0 (random pushes on the block) to collect D = {(s_t, a_t, s_t+1)}
+    Run base policy pi_0 (random pushes on the object) to collect D = {(s_t, a_t, s_t+1)}
     while not done:
         train f_theta and the per-setting latents on D
         for rollout m = 1..M:
             for t = 1..T:
-                a_t = first action of random-shooting MPC (push block centroid to the goal)
+                a_t = first action of random-shooting MPC (push the object to the goal)
                 execute a_t, add (s_t, a_t, s_t+1) to D
 
-Physics settings. A fixed pool of block physics settings (mass, static and dynamic friction)
-is sampled once. Each setting has an id and its own latent vector (a row of an nn.Embedding),
-learned only by backprop through the dynamics loss. Every rollout assigns settings from the
-pool to the parallel envs (env.set_physics + reconfigure), so a setting always uses the same
-latent, and that latent keeps being trained as more data from that setting comes in.
+Tasks (--task, env/tasks.py): "block" pushes PushBlock-v1's 4 cm cube, "ball" rolls ManiSkill
+RollBall-v1's ball (RollBallPhys-v1). The task sets the object, the sampled physics, the push
+ranges and whether the model predicts rotation.
+
+Physics settings. A fixed pool of physics settings (mass, friction, and for the ball its
+rolling resistance) is sampled once. Each setting has an id and its own latent vector (a row of
+an nn.Embedding), learned only by backprop through the dynamics loss. Every rollout assigns
+settings from the pool to the parallel envs (env.set_physics + reconfigure), so a setting
+always uses the same latent, and that latent keeps being trained as more data from that
+setting comes in.
 
 Model input: all observed points above the table plane (found by its known height, i.e. the
-block) plus --table-points evenly spread table points, expressed in the push's action frame. Pushes
-come from a mix of aimed and uniformly placed actions (see policy/mpc.py), so the data also
-contains pushes that miss the block.
+object) plus --table-points evenly spread table points, expressed in the push's action frame.
+Pushes come from a mix of aimed and uniformly placed actions (see policy/mpc.py), so the data
+also contains pushes that miss the object. With --save-images (default) the camera image of
+every transition is stored too, for the image-feature models (scripts/dino_features.py,
+scripts/ablate.py).
 
 Run from the repo root:
-    python train_dynamics.py --run-dir runs/dynamics0
+    python train_dynamics.py --run-dir runs/block
+    python train_dynamics.py --task ball --run-dir runs/ball
     python train_dynamics.py --run-dir runs/quick --num-envs 8 --pool-size 16 --iterations 2   # smoke test
     python train_dynamics.py --task push_t --run-dir runs/push_t0 --iterations 0   # the T (random pushes only, for now)
 
 TensorBoard (loss curves, rollout stats, predicted vs. true point flow figures):
-    .venv/bin/tensorboard --logdir runs --port 6009
+    tensorboard --logdir runs --port 6009
 """
 
 from __future__ import annotations
@@ -69,25 +77,26 @@ from dynamics_model.model import (
     true_flow_magnitude,
 )
 from dynamics_model.viz import flow_figure, plt
-from env import PushPrimitiveConfig, make_push_env
-from env.push_t import WORKSPACE as PUSH_T_WORKSPACE
-from env.push_t import make_push_t_env
+from env import PushPrimitiveConfig, get_task, make_push_env
+from env.observation import OBS_MODE, split_obs
+from env.tasks import ALIASES, TASKS
 from policy.mpc import UNIFORM_HIGH, UNIFORM_LOW, ActionSampler, random_shooting_mpc
 
 warnings.filterwarnings("ignore")
+
+PHYSICS_FIELDS = ["mass", "static_friction", "dynamic_friction", "linear_damping", "angular_damping"]
 
 
 @dataclass
 class Config:
     run_dir: str = "runs/dynamics"
-    # which env: "push_block" (PushBlock-v1, gripper) or "push_t" (PushTPhysics-v1, stick). The
-    # physics / push ranges below are the block's; push_t replaces the ones in TASK_DEFAULTS
-    # unless they are given explicitly.
-    task: str = "push_block"
+    # block | ball | push_t (env/tasks.py; "push_block" = block). The physics / push ranges and
+    # n_in below are the block's; the task replaces them (task_defaults) unless given explicitly.
+    task: str = "block"
     seed: int = 0
     # resume: continue from a previous run (its dataset, physics pool, model and latents, and
     # rollout count). init_model optionally replaces its model + latents with another checkpoint
-    # trained on the same dataset (e.g. scripts/compare_encoders.py output); add_settings adds new
+    # trained on the same dataset (e.g. scripts/ablate.py output); add_settings adds new
     # physics settings (new latent rows, initialised at the mean latent) to the pool.
     resume_from: str = ""
     init_model: str = ""
@@ -95,10 +104,15 @@ class Config:
     # environments
     num_envs: int = 32  # parallel envs per rollout
     pool_size: int = 64  # number of unique physics settings (= number of latents)
+    # physics ranges of the pool. The defaults below are the block task's; --task ball switches
+    # to the ball's (env/tasks.py) unless a range is given explicitly.
     mass: tuple = (0.05, 1.0)  # kg, log-uniform
     static_friction: tuple = (0.2, 1.0)
     dynamic_ratio: tuple = (0.5, 1.0)  # mu_d = mu_s * U(ratio)  (keeps mu_d <= mu_s)
+    linear_damping: tuple = (0.0, 0.0)  # 1/s (rolling resistance; the ball task samples these)
+    angular_damping: tuple = (0.0, 0.0)
     pushes_per_rollout: int = 5  # T
+    save_images: bool = True  # store the camera image of every transition (image-feature models)
     # algorithm
     init_rollouts: int = 4  # random-policy rollouts for the initial dataset
     iterations: int = 10
@@ -107,34 +121,38 @@ class Config:
     mpc_horizon: int = 1
     random_uniform_fraction: float = 0.25  # random policy: share of pushes placed anywhere
     mpc_uniform_fraction: float = 0.5  # MPC proposals: share placed anywhere
-    # push force / duration ranges for random and MPC pushes. Pushes longer than ~0.8 s mostly
-    # keep accelerating a block that already slides and launch it (unpredictable, > 30 cm)
+    # push force / duration ranges for random and MPC pushes (task defaults, see above). Block
+    # pushes longer than ~0.8 s mostly keep accelerating a block that already slides and launch
+    # it (unpredictable, > 30 cm)
     min_force: float = 0.2  # N
     max_force: float = 5.0  # N
     min_duration: float = 0.3  # s
     max_duration: float = 0.8  # s
     # model / training
-    encoder: str = "pointnet"  # pointnet | pointnet_early | cross_attn | transformer (dynamics_model/model.py)
+    encoder: str = "pointnet"  # see dynamics_model/model.py
     latent_dim: int = 8
-    # model size: point feature width, MLP head hidden width and number of head layers
-    feat_dim: int = 128
-    hidden: int = 256
-    head_layers: int = 3
+    feat_dim: int = 128  # encoder output width
+    hidden: int = 256  # head width
+    layers: int = 3  # head linear layers (plain MLP) or residual blocks (--residual)
+    head_layers: int = 0  # the push_t branch's name for `layers` (0 = use layers)
+    residual: bool = False  # pre-LayerNorm residual MLP head instead of the plain MLP
     pos_embed: str = "none"  # point coordinates into the encoder: "none" (raw xyz) or "fourier"
     # attention readout (cross_attn / transformer): "simple" (one bare attention step) or "block"
     # (pre-norm cross-attention blocks: LayerNorm, residual, feed-forward), readout_layers of them
     readout: str = "simple"
     readout_layers: int = 1
-    # transformer / joint_transformer: self-attention layers (0 = the encoder's default: 2 / 3) and
-    # dropout inside them (attention weights, feed-forward, residual branches; training only)
+    # transformer / joint_transformer / bicross_transformer: self-attention layers (0 = the
+    # encoder's default: 2 / 3 / 3) and dropout inside them (attention weights, feed-forward,
+    # residual branches; training only)
     tf_layers: int = 0
     dropout: float = 0.0
+    ffn_mult: int = 2  # feed-forward width / token width (joint_transformer, bicross_transformer)
     # model input points: every observed point above the table (the block shows ~150-330), then
-    # min(table_points, n_in - block points) table points spread evenly by farthest point
-    # sampling, then repeats of the block points to fill
+    # min(table_points, n_in - object points) table points spread evenly by farthest point
+    # sampling, then repeats of the object points to fill
     n_in: int = 512
     table_points: int = 100
-    n_loss: int = 512  # block points used in the loss (same rule)
+    n_loss: int = 512  # object points used in the loss (same rule)
     # each training phase: up to max_train_steps, checking the val error every eval_every steps;
     # stops after `patience` checks without improvement and keeps the best model + latents
     max_train_steps: int = 10000
@@ -152,90 +170,139 @@ class Config:
     latent_lr: float = 1e-2
     latent_l2: float = 1e-3
     # "absolute": mean point-flow error in m. "relative": each push's error divided by how far
-    # the block moved + relative_floor, so small moves count as much as long slides
+    # the object moved + relative_floor, so small moves count as much as long slides
     # (logged cm errors stay absolute either way; early stopping uses the training objective)
     loss: str = "absolute"
     relative_floor: float = 0.01  # m
-    # augmentation (training batches only)
+    data_fraction: float = 1.0  # train on this share of the training split (data-scaling ablation)
+    # augmentation (training batches only; point models)
     mirror_aug: bool = True  # reflect samples across the push direction (y -> -y in the action frame)
     point_noise: float = 0.001  # m, Gaussian noise on the input points
 
 
 # ------------------------------------------------------------------ tasks
-TASKS = ["push_block", "push_t"]
+def task_defaults(task) -> dict:
+    """Config fields whose defaults come from the task (env/tasks.py)."""
+    t = get_task(task)
+    return dict(mass=t.mass, static_friction=t.static_friction, dynamic_ratio=t.dynamic_ratio,
+                linear_damping=t.linear_damping, angular_damping=t.angular_damping,
+                min_force=t.force[0], max_force=t.force[1], min_duration=t.duration[0], max_duration=t.duration[1],
+                n_in=t.n_in)
 
-# Config values that differ per task (the Config defaults are push_block's).
-TASK_DEFAULTS = {
-    "push_block": {},
-    "push_t": dict(
-        mass=(0.35, 1.05),  # kg, around stock PushT's 0.7 (env.push_t.PHYSICS_RANGES)
-        static_friction=(0.8, 2.5),  # T-table, around stock PushT's 1.65
-        # sliding takes mu * m * g, ~3-26 N over these ranges; force beyond it while the T slides
-        # only accelerates it, so pushes are short
-        min_force=1.0,
-        max_force=25.0,
-        min_duration=0.2,
-        max_duration=0.6,
-        # the camera sees ~1500-2500 T points (7x the block's area): 924 of them (+100 table)
-        # space them ~4 mm apart (412 would be ~6.5 mm), for where a push meets the T's edge
-        n_in=1024,
-    ),
-}
+
+TASK_NAMES = list(TASKS) + list(ALIASES)
+# the push_t branch's interface: Config values per task (Config(task=..., **TASK_DEFAULTS[task]))
+TASK_DEFAULTS = {name: task_defaults(name) for name in TASK_NAMES}
+
+
+def task_workspace(task):
+    """Point-cloud crop of the task (observed_cloud's workspace)."""
+    t = get_task(task)
+    return t.workspace or (WORKSPACE_LOW, WORKSPACE_HIGH)
+
+
+def task_uniform_box(task):
+    """World xy box ((x_lo, y_lo), (x_hi, y_hi)) of the task's uniformly placed pushes."""
+    t = get_task(task)
+    return t.uniform_box or (UNIFORM_LOW, UNIFORM_HIGH)
+
+
+def make_task_env(task, num_envs):
+    """The task's env with its push primitive (gripper for block / ball, stick for push_t)."""
+    t = get_task(task)
+    if t.name == "push_t":
+        from env.push_t import make_push_t_env
+        return make_push_t_env(num_envs=num_envs, obs_mode="pointcloud")
+    return make_push_env(num_envs=num_envs, obs_mode=OBS_MODE, task=t, push_config=PushPrimitiveConfig(phase_timeout=2.0))
 
 
 def task_spec(name):
-    """What differs between the tasks besides the Config values: the env, the pushed object,
-    the point-cloud crop, the push heights, where uniform pushes go, and the force scale."""
-    if name == "push_block":
-        return SimpleNamespace(
-            make_env=lambda n: make_push_env(num_envs=n, obs_mode="pointcloud",
-                                             push_config=PushPrimitiveConfig(phase_timeout=2.0)),
-            obj="obj",  # env attribute of the pushed object
-            goal_xy=lambda u: u.goal_region.pose.p[:, :2],
-            workspace=(WORKSPACE_LOW, WORKSPACE_HIGH),
-            height=(0.01, 0.05),  # m, p_z of sampled pushes (the block is 4 cm tall)
-            uniform_box=(UNIFORM_LOW, UNIFORM_HIGH),
-            line_width=0.005,  # m, half-width of the strip an aimed push's contact point is searched in
-            action_scale=ACTION_SCALE,
-        )
-    if name == "push_t":
-        return SimpleNamespace(
-            make_env=lambda n: make_push_t_env(num_envs=n, obs_mode="pointcloud"),
-            obj="tee",
-            goal_xy=lambda u: u.goal_tee.pose.p[:, :2],
-            workspace=PUSH_T_WORKSPACE,
-            height=(0.01, 0.035),  # m, stick tip heights that touch the 4 cm T
-            uniform_box=((-0.40, -0.35), (0.10, 0.30)),  # around the T's spawn area and goal
-            # the stick is 16 mm wide: searching a strip of its radius + 1 mm makes p the first
-            # contact of its whole width, so its run-up behind p is clear of the T
-            line_width=0.009,
-            action_scale=(0.04, 20.0, 1.0),  # p_z (m), F (N), T (s)
-        )
-    raise ValueError(f"unknown task {name!r}; choose from {TASKS}")
+    """The push_t branch's task interface (eval_mpc_push_t.py, scripts/flow_video_push_t.py, ...),
+    built from env/tasks.py: the env, the pushed object, the point-cloud crop, the push heights,
+    where uniform pushes go, and the action scale."""
+    t = get_task(name)
+    return SimpleNamespace(
+        make_env=lambda n: make_task_env(t, n),
+        obj=t.obj_attr,  # env attribute of the pushed object
+        goal_xy=lambda u: getattr(u, t.goal_attr).pose.p[:, :2],
+        workspace=task_workspace(t),
+        height=t.push_height,
+        uniform_box=task_uniform_box(t),
+        line_width=t.line_width,
+        action_scale=t.action_scale,
+        spec=t,
+    )
+
+
+MODEL_OPTION_DEFAULTS = dict(action_scale=ACTION_SCALE, pos_embed="none", readout="simple", readout_layers=1,
+                             tf_layers=None, dropout=0.0, ffn_mult=2)
+
+
+def model_kwargs(cfg: Config, task=None) -> dict:
+    """DynamicsModel arguments. Options left at their defaults are not listed, so the checkpoints
+    of models that don't use them keep the model_kwargs they had."""
+    t = get_task(task or cfg.task)
+    kw = dict(latent_dim=cfg.latent_dim, feat_dim=cfg.feat_dim, hidden=cfg.hidden, layers=cfg.head_layers or cfg.layers,
+              encoder=cfg.encoder, rotation=t.rotation, residual=cfg.residual)
+    options = dict(action_scale=tuple(t.action_scale), pos_embed=cfg.pos_embed, readout=cfg.readout,
+                   readout_layers=cfg.readout_layers, tf_layers=cfg.tf_layers or None, dropout=cfg.dropout,
+                   ffn_mult=cfg.ffn_mult)
+    kw.update({k: v for k, v in options.items() if v != MODEL_OPTION_DEFAULTS[k]})
+    return kw
+
+
+def parse_config(argv=None) -> Config:
+    """Command line -> Config. Fields not given take the task's defaults (task_defaults), then
+    the Config defaults."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    choices = dict(loss=["absolute", "relative"], encoder=ENCODERS, task=TASK_NAMES, lr_schedule=["constant", "cosine"],
+                   pos_embed=POS_EMBEDS, readout=READOUTS)
+    for f, v in asdict(Config()).items():
+        if isinstance(v, bool):
+            kw = dict(action=argparse.BooleanOptionalAction)
+        elif isinstance(v, tuple):
+            kw = dict(nargs=2, type=type(v[0]))
+        else:
+            kw = dict(type=type(v))
+        if f in choices:
+            kw["choices"] = choices[f]
+        ap.add_argument("--" + f.replace("_", "-"), default=argparse.SUPPRESS, help=f"default {v}", **kw)
+    given = {k: tuple(v) if isinstance(v, list) else v for k, v in vars(ap.parse_args(argv)).items()}
+    base = {**asdict(Config()), **task_defaults(given.get("task", Config.task)), **given}
+    return Config(**base)
 
 
 # ------------------------------------------------------------------ settings
-# Seed of the held-out test settings (eval_latent_inference.py). Training settings never use it,
-# and since physics values are drawn from continuous ranges, test settings are always unseen.
+# Seed of the held-out test settings (eval_latent_inference.py / eval_mpc.py). Training settings
+# never use it, and since physics values are drawn from continuous ranges, test settings are
+# always unseen.
 TEST_SEED = 1000
 
 
 def make_physics_pool(cfg: Config, seed=None, size=None):
+    """size physics settings drawn from cfg's ranges: dicts with the task's physics fields (the
+    T's damping, for one, is not sampled: the env keeps stock PushT's), and their tensor."""
+    fields = get_task(cfg.task).physics_fields
     seed = cfg.seed if seed is None else seed
     size = cfg.pool_size if size is None else size
     rng = np.random.default_rng(seed)
     mass = np.exp(rng.uniform(np.log(cfg.mass[0]), np.log(cfg.mass[1]), size))
     mu_s = rng.uniform(*cfg.static_friction, size)
     mu_d = mu_s * rng.uniform(*cfg.dynamic_ratio, size)
+    lin = rng.uniform(*cfg.linear_damping, size)
+    ang = rng.uniform(*cfg.angular_damping, size)
     pool = [
-        {"mass": float(m), "static_friction": float(s), "dynamic_friction": float(d)}
-        for m, s, d in zip(mass, mu_s, mu_d)
+        {k: v for k, v in {"mass": float(m), "static_friction": float(s), "dynamic_friction": float(d),
+                           "linear_damping": float(l), "angular_damping": float(a)}.items() if k in fields}
+        for m, s, d, l, a in zip(mass, mu_s, mu_d, lin, ang)
     ]
-    return pool, pool_tensor(pool)
+    return pool, pool_tensor(pool, fields)
 
 
-def pool_tensor(pool):
-    return torch.tensor([[p["mass"], p["static_friction"], p["dynamic_friction"]] for p in pool], dtype=torch.float32)
+def pool_tensor(pool, fields=PHYSICS_FIELDS):
+    """(len(pool), len(fields)) tensor of the settings' physics (missing fields 0)."""
+    fields = [k for k in PHYSICS_FIELDS if k in fields]  # always in PHYSICS_FIELDS order
+    return torch.tensor([[p.get(k, 0.0) for k in fields] for p in pool], dtype=torch.float32)
 
 
 def settings_for_rollout(counts, num_envs, rng: np.random.Generator):
@@ -246,28 +313,35 @@ def settings_for_rollout(counts, num_envs, rng: np.random.Generator):
 
 
 # ------------------------------------------------------------------ rollouts
-def run_rollout(env, cfg, pool, pool_t, ids, policy, buf, rollout_idx):
+def run_rollout(env, cfg, pool, pool_t, ids, policy, buf, rollout_idx, task=None):
+    """One rollout of cfg.pushes_per_rollout pushes in every parallel env, with the physics
+    settings `ids` (indices into pool). policy(cloud, setting ids, goal xy, image) -> actions
+    (num_envs, 7). Every push is stored in buf (with its image if cfg.save_images)."""
+    task = get_task(task or cfg.task)
     u = env.unwrapped
     dev = u.device
-    task = task_spec(cfg.task)
     u.set_physics([pool[i] for i in ids])
     obs, _ = env.reset(seed=cfg.seed * 100_000 + rollout_idx, options={"reconfigure": True})
-    obj = getattr(u, task.obj)  # the pushed object (block or T)
+    obj = getattr(u, task.obj_attr)  # the pushed object (block, ball or T)
     seg_ids = torch.tensor([o.per_scene_id for o in obj._objs], device=dev)
     ids_t = torch.as_tensor(ids, device=dev)
-    goal = task.goal_xy(u).clone()
-    n_added, contact, unreachable = 0, [], []
+    goal = getattr(u, task.goal_attr).pose.p[:, :2].clone()
+    n_added, contact, settle, collided, unreachable = 0, [], [], [], []
     for _ in range(cfg.pushes_per_rollout):
-        cloud, n_obs = observed_cloud(obs, cfg.n_in, cfg.table_points, task.workspace)
+        obs, img = split_obs(obs, env)
+        cloud, n_obs = observed_cloud(obs, cfg.n_in, cfg.table_points, task_workspace(task))
         loss_pts, valid_loss = block_points(obs, seg_ids, cfg.n_loss)
-        a = policy(cloud, ids_t, goal)
+        a = policy(cloud, ids_t, goal, img)
         pts_in = model_input(cloud, a)
         valid_in = n_obs >= 10
         p0, q0 = obj.pose.p.clone(), obj.pose.q.clone()
         obs, _, _, _, info = env.step(a)
         p1, q1 = obj.pose.p.clone(), obj.pose.q.clone()
 
-        R, t = pose_change(p0, q0, p1, q1)
+        if task.rotation:
+            R, t = pose_change(p0, q0, p1, q1)
+        else:  # the object's rotation is not learned: its motion is the translation of its center
+            R, t = torch.eye(3, device=dev).expand(len(p0), 3, 3), p1 - p0
         origin, R_a = action_frame(a)
         R_f, t_f = world_transform_to_frame(R, t, origin, R_a)
         still_on_table = (p0[:, 2] > 0) & (p1[:, 2] > 0)
@@ -286,14 +360,20 @@ def run_rollout(env, cfg, pool, pool_t, ids, policy, buf, rollout_idx):
             action=a[keep],
             physics=pool_t.to(dev)[ids_t][keep],
             made_contact=info["push"]["made_contact"][keep],
+            image=img[keep] if (img is not None and cfg.save_images) else None,
         )
         n_added += int(keep.sum())
         contact.append(info["push"]["made_contact"].float().mean().item())
+        no = torch.zeros(len(a), dtype=torch.bool, device=dev)  # the T's stick primitive reports neither
+        collided.append(info["push"].get("collided", no).float().mean().item())
+        settle.append(info["push"]["settle_time"].mean().item() if "settle_time" in info["push"] else 0.0)
     dist = (obj.pose.p[:, :2] - goal).norm(dim=-1)
     on_table = obj.pose.p[:, 2] > 0
     return {
         "samples": n_added,
         "contact_rate": float(np.mean(contact)),
+        "collided_rate": float(np.mean(collided)),
+        "settle_time_s": float(np.mean(settle)),
         "unreachable_rate": float(np.mean(unreachable)),
         # mean over objects still on the table (one knocked onto the floor would dominate)
         "final_goal_dist_cm": 100 * dist[on_table].mean().item() if on_table.any() else float("nan"),
@@ -308,34 +388,55 @@ def run_rollout(env, cfg, pool, pool_t, ids, policy, buf, rollout_idx):
 EVAL_CHUNK = 512
 
 
+def batch_inputs(model, t, b):
+    """The model's observation input for the transitions b (dynamics_model.model.ENCODER_IO): the
+    action-frame cloud, precomputed image tokens, or images attached to the buffer."""
+    return t[model.input_key][b]
+
+
+def aux_inputs(model, t, b):
+    """The second input of fusion models (None otherwise)."""
+    return t[model.aux_key][b] if model.aux_key else None
+
+
 def evaluate(model, latents, t, idx):
     model.eval()
     errs = []
     with torch.no_grad():
         for i in range(0, len(idx), EVAL_CHUNK):
             b = idx[i:i + EVAL_CHUNK]
-            R, tr = model(t["pts_in"][b], t["act_feat"][b], latents(t["setting"][b]))
+            R, tr = model(batch_inputs(model, t, b), t["act_feat"][b], latents(t["setting"][b]), act_world=t["action"][b],
+                          aux=aux_inputs(model, t, b))
             errs.append(point_flow_loss(t["pts_loss"][b], R, tr, t["R_gt"][b], t["t_gt"][b]))
     model.train()
     return torch.cat(errs) if errs else torch.zeros(0)
 
 
-def augment(pts_in, pts_loss, R, t, cfg):
+def augment(x, pts_loss, R, t, cfg, kind="points"):
     """Training-time augmentation, in the action frame.
 
     Mirror: reflecting a push across its own direction (y -> -y) gives another valid push - the
-    cube, the gripper and the table are symmetric - so with S = diag(1, -1, 1) the points become
-    S x and the block's motion R, t becomes S R S, S t.
+    object, the gripper and the table are symmetric - so with S = diag(1, -1, 1) the points become
+    S x and the object's motion R, t becomes S R S, S t. kind (model.aug_kind): "points" mirrors
+    the input cloud, "flip" mirrors an action-frame image by flipping its rows (row <-> y),
+    "none" = world-frame inputs that cannot be mirrored (no augmentation at all).
     Noise: small Gaussian jitter on the input points (not on the loss points)."""
+    if kind == "none":
+        return x, pts_loss, R, t
     if cfg.mirror_aug:
+        m = torch.rand(len(R), device=R.device) < 0.5
         s = torch.ones(len(R), 3, device=R.device)
-        s[torch.rand(len(R), device=R.device) < 0.5, 1] = -1
-        pts_in, pts_loss = pts_in * s[:, None], pts_loss * s[:, None]
+        s[m, 1] = -1
+        pts_loss = pts_loss * s[:, None]
         R = s[:, :, None] * R * s[:, None, :]  # S R S
         t = t * s
-    if cfg.point_noise > 0:
-        pts_in = pts_in + cfg.point_noise * torch.randn_like(pts_in)
-    return pts_in, pts_loss, R, t
+        if kind == "points":
+            x = x * s[:, None]
+        else:
+            x = torch.where(m[:, None, None, None], x.flip(1), x)
+    if kind == "points" and cfg.point_noise > 0:
+        x = x + cfg.point_noise * torch.randn_like(x)
+    return x, pts_loss, R, t
 
 
 def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
@@ -344,21 +445,30 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
     to TensorBoard. step: [global step]."""
     t = buf.tensors(dev)
     tr_idx, va_idx = buf.split_indices(dev)
+    if cfg.data_fraction < 1.0:  # data-scaling ablation: a fixed random subset of the training split
+        g = torch.Generator(device="cpu").manual_seed(cfg.seed)
+        keep = torch.randperm(len(tr_idx), generator=g)[: max(1, int(cfg.data_fraction * len(tr_idx)))]
+        tr_idx = tr_idx[keep.to(dev)]
+    kind = model.aug_kind
     floor = cfg.relative_floor if cfg.loss == "relative" else None
     val_mag = true_flow_magnitude(t["pts_loss"][va_idx], t["R_gt"][va_idx], t["t_gt"][va_idx])
-    moved = val_mag > 0.005  # pushes where the block actually moved
+    moved = val_mag > 0.005  # pushes where the object actually moved
 
-    # flow figure: the same few validation pushes all phase (3 where the block moved, 1 where it
+    # flow figure: the same few validation pushes all phase (3 where the object moved, 1 where it
     # didn't), drawn every figure_every steps and at the end
     g = torch.Generator(device="cpu").manual_seed(step[0])
     mv, st = va_idx[moved].cpu(), va_idx[~moved].cpu()
     pick = torch.cat([mv[torch.randperm(len(mv), generator=g)[:3]], st[torch.randperm(len(st), generator=g)[:1]]]).to(dev)
 
     def log_figure():
-        if len(pick):
+        if len(pick) and tb is not None:
             fig = flow_figure(model, latents, t, pick)
             tb.add_figure("val/point_flow", fig, step[0])
             plt.close(fig)
+
+    def scalar(name, v):
+        if tb is not None:
+            tb.add_scalar(name, v, step[0])
 
     losses = []
     best_err, best_state, since_best = float("inf"), None, 0
@@ -373,9 +483,9 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
             if i % 100 == 0:
                 tb.add_scalar("train/lr_factor", f, step[0])
         b = tr_idx[torch.randint(len(tr_idx), (cfg.batch_size,), device=dev)]
-        pts_in, pts_loss, R_gt, t_gt = augment(t["pts_in"][b], t["pts_loss"][b], t["R_gt"][b], t["t_gt"][b], cfg)
+        x, pts_loss, R_gt, t_gt = augment(batch_inputs(model, t, b), t["pts_loss"][b], t["R_gt"][b], t["t_gt"][b], cfg, kind)
         z = latents(t["setting"][b])
-        R, tr = model(pts_in, t["act_feat"][b], z)
+        R, tr = model(x, t["act_feat"][b], z, act_world=t["action"][b], aux=aux_inputs(model, t, b))
         err = point_flow_loss(pts_loss, R, tr, R_gt, t_gt)
         objective = training_objective(err, true_flow_magnitude(pts_loss, R_gt, t_gt), floor).mean()
         loss = objective + cfg.latent_l2 * z.pow(2).sum(-1).mean()
@@ -385,17 +495,17 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
         flow = err.mean()
         losses.append(flow.item())
         step[0] += 1
-        tb.add_scalar("train/point_flow_err_cm", 100 * flow.item(), step[0])
-        tb.add_scalar("train/loss", loss.item(), step[0])
+        scalar("train/point_flow_err_cm", 100 * flow.item())
+        scalar("train/loss", loss.item())
         if cfg.figure_every and i % cfg.figure_every == 0:
             log_figure()
 
         if len(va_idx) and i % cfg.eval_every == 0:
             val_err = evaluate(model, latents, t, va_idx)
-            tb.add_scalar("val/point_flow_err_cm", 100 * val_err.mean().item(), step[0])
+            scalar("val/point_flow_err_cm", 100 * val_err.mean().item())
             err = training_objective(val_err, val_mag, floor).mean().item()  # early stopping criterion
             if floor is not None:
-                tb.add_scalar("val/relative_objective", err, step[0])
+                scalar("val/relative_objective", err)
             if err < best_err:
                 best_err, since_best = err, 0
                 best_state = ({k: v.clone() for k, v in model.state_dict().items()},
@@ -409,8 +519,8 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
         latents.load_state_dict(best_state[1])
     steps_run = i
 
-    # validation error, overall and on the pushes where the block actually moved (> 5 mm);
-    # "no motion" = error of always predicting that the block stays put (= how far it moved)
+    # validation error, overall and on the pushes where the object actually moved (> 5 mm);
+    # "no motion" = error of always predicting that the object stays put (= how far it moved)
     val = evaluate(model, latents, t, va_idx)
     still = val_mag
     log_figure()  # final figure, with the restored best model
@@ -420,7 +530,7 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
         "train_err_cm": 100 * float(np.mean(losses[-100:])),
         "val_err_cm": 100 * val.mean().item(),
         "val_err_moved_cm": 100 * val[moved].mean().item() if moved.any() else float("nan"),
-        # error as a fraction of how far the block moved (median over pushes that moved > 5 mm)
+        # error as a fraction of how far the object moved (median over pushes that moved > 5 mm)
         "val_rel_err_moved": (val[moved] / still[moved]).median().item() if moved.any() else float("nan"),
         "val_no_motion_baseline_cm": 100 * still.mean().item(),
         "val_frac_moved": moved.float().mean().item(),
@@ -431,37 +541,9 @@ def train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=None):
 
 # ------------------------------------------------------------------ main
 def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    per_task = set().union(*TASK_DEFAULTS.values())
-    for f, v in asdict(Config()).items():
-        if isinstance(v, bool):
-            kw = dict(action=argparse.BooleanOptionalAction)
-        elif isinstance(v, tuple):
-            kw = dict(nargs=2, type=type(v[0]))
-        else:
-            kw = dict(type=type(v))
-        if f == "loss":
-            kw["choices"] = ["absolute", "relative"]
-        if f == "encoder":
-            kw["choices"] = ENCODERS
-        if f == "task":
-            kw["choices"] = TASKS
-        if f == "lr_schedule":
-            kw["choices"] = ["constant", "cosine"]
-        if f == "pos_embed":
-            kw["choices"] = POS_EMBEDS
-        if f == "readout":
-            kw["choices"] = READOUTS
-        # values that differ per task default to None here: filled from the task below
-        ap.add_argument("--" + f.replace("_", "-"), default=None if f in per_task else v, **kw)
-    args = {k: tuple(v) if isinstance(v, list) else v for k, v in vars(ap.parse_args()).items()}
-    # precedence: explicit command-line value > the task's default > Config default (push_block's)
-    for k, v in TASK_DEFAULTS[args["task"]].items():
-        if args[k] is None:
-            args[k] = v
-    cfg = Config(**{k: v for k, v in args.items() if v is not None})
-    task = task_spec(cfg.task)
-    if cfg.task == "push_t" and cfg.iterations > 0:
+    cfg = parse_config()
+    task = get_task(cfg.task)
+    if task.name == "push_t" and cfg.iterations > 0:
         raise SystemExit("push_t: the MPC rounds need the T's coverage reward, which isn't built yet. "
                          "Run with --iterations 0 (random-push data + training) for now.")
 
@@ -479,9 +561,11 @@ def main():
         prev = Path(cfg.resume_from)
         pool = json.loads((prev / "physics_pool.json").read_text())
         buf = TransitionBuffer.load(prev / "dataset.pt", seed=cfg.seed)
-        ckpt = torch.load(cfg.init_model or prev / "checkpoint.pt")
-        saved_enc = ckpt.get("encoder", ckpt.get("config", {}).get("encoder", "pointnet"))
-        assert saved_enc == cfg.encoder, f"checkpoint uses encoder {saved_enc!r}; pass --encoder {saved_enc}"
+        ckpt = torch.load(cfg.init_model or prev / "checkpoint.pt", weights_only=False)
+        saved_kw = ckpt.get("model_kwargs") or {"encoder": ckpt.get("encoder", "pointnet")}
+        want = model_kwargs(cfg)
+        bad = {k: (saved_kw[k], want[k]) for k in saved_kw if k in want and saved_kw[k] != want[k]}
+        assert not bad, f"checkpoint model differs from the requested one (saved, requested): {bad}"
         rollout = sum('"rollout"' in line for line in open(prev / "metrics.jsonl"))
         print(f"resuming from {prev}: {len(buf)} transitions, {len(pool)} settings, {rollout} rollouts done, "
               f"model from {cfg.init_model or prev / 'checkpoint.pt'}", flush=True)
@@ -495,17 +579,13 @@ def main():
         extra, _ = make_physics_pool(cfg, seed=extra_seed, size=cfg.add_settings)
         pool = pool + extra
         print(f"added {cfg.add_settings} new physics settings (ids {n_old}-{len(pool) - 1})", flush=True)
-    pool_t = pool_tensor(pool)
+    pool_t = pool_tensor(pool, task.physics_fields)
     (run_dir / "physics_pool.json").write_text(json.dumps(pool, indent=2))
 
-    env = task.make_env(cfg.num_envs)
+    env = make_task_env(task, cfg.num_envs)
     dev = env.unwrapped.device
 
-    model_kwargs = dict(latent_dim=cfg.latent_dim, encoder=cfg.encoder, feat_dim=cfg.feat_dim, hidden=cfg.hidden,
-                        layers=cfg.head_layers, action_scale=tuple(task.action_scale), pos_embed=cfg.pos_embed,
-                        readout=cfg.readout, readout_layers=cfg.readout_layers,
-                        tf_layers=cfg.tf_layers or None, dropout=cfg.dropout)
-    model = DynamicsModel(**model_kwargs).to(dev)
+    model = DynamicsModel(**model_kwargs(cfg)).to(dev)
     latents = LatentTable(len(pool), cfg.latent_dim).to(dev)
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
@@ -519,11 +599,13 @@ def main():
         {"params": latents.parameters(), "lr": cfg.latent_lr, "weight_decay": 0.0},
     ])
     ranges = dict(force=(cfg.min_force, cfg.max_force), duration=(cfg.min_duration, cfg.max_duration),
-                  height=task.height, uniform_low=task.uniform_box[0], uniform_high=task.uniform_box[1],
-                  line_width=task.line_width)
+                  height=task.push_height, shape=task.shape, uniform_low=task_uniform_box(task)[0],
+                  uniform_high=task_uniform_box(task)[1], line_width=task.line_width)
     random_sampler = ActionSampler(uniform_fraction=cfg.random_uniform_fraction, **ranges)
     mpc_sampler = ActionSampler(uniform_fraction=cfg.mpc_uniform_fraction, **ranges)
-    log = open(run_dir / "metrics.jsonl", "a")
+    # a new run writes a fresh log (a job restarted from scratch in the same directory, e.g. after
+    # being requeued, would otherwise append to the previous attempt's records)
+    log = open(run_dir / "metrics.jsonl", "w")
 
     def next_settings():
         counts = np.bincount(torch.cat(buf.data["setting"]).numpy(), minlength=len(pool)) if len(buf) else np.zeros(len(pool))
@@ -531,9 +613,10 @@ def main():
 
     def save():
         torch.save({"model": model.state_dict(), "latents": latents.state_dict(), "config": asdict(cfg),
-                    "encoder": cfg.encoder, "task": cfg.task, "model_kwargs": model_kwargs, "physics_pool": pool},
-                   run_dir / "checkpoint.pt")
-        buf.save(run_dir / "dataset.pt")
+                    "model_kwargs": model_kwargs(cfg), "task": cfg.task, "encoder": cfg.encoder,
+                    "physics_pool": pool}, run_dir / "checkpoint.pt")
+        buf.save(run_dir / "dataset.pt", meta={"task": cfg.task, "config": asdict(cfg),
+                                               "physics_fields": [k for k in PHYSICS_FIELDS if k in task.physics_fields]})
     tb = SummaryWriter(str(run_dir / "tb"))
     step = [0]  # global gradient step
 
@@ -551,21 +634,21 @@ def main():
                 tb.add_scalar(f"{tag}/{k}", v, x)
         tb.flush()
 
-    def random_policy(cloud, ids, goal):
+    def random_policy(cloud, ids, goal, img=None):
         return random_sampler(cloud, 1)[:, 0]
 
-    def mpc_policy(cloud, ids, goal):
+    def mpc_policy(cloud, ids, goal, img=None):
         model.eval()
         with torch.no_grad():
-            a, _ = random_shooting_mpc(model, cloud, latents(ids), goal, mpc_sampler,
-                                       num_samples=cfg.mpc_samples, horizon=cfg.mpc_horizon)
+            a, _ = random_shooting_mpc(model, cloud, latents(ids), goal, mpc_sampler, num_samples=cfg.mpc_samples,
+                                       horizon=cfg.mpc_horizon, half_size=task.half_size)
         model.train()
         return a
 
     t0 = time.time()
     for k in range(cfg.init_rollouts):
         emit({"phase": "random", "rollout": rollout,
-              **run_rollout(env, cfg, pool, pool_t, next_settings(), random_policy, buf, rollout)})
+              **run_rollout(env, cfg, pool, pool_t, next_settings(), random_policy, buf, rollout, task)})
         rollout += 1
         if (k + 1) % 10 == 0:
             save()  # dataset so far (+ the untrained model): a stopped run can --resume-from it
@@ -575,7 +658,7 @@ def main():
         save()
         for _ in range(cfg.rollouts_per_iter):
             emit({"phase": "mpc", "iteration": it, "rollout": rollout,
-                  **run_rollout(env, cfg, pool, pool_t, next_settings(), mpc_policy, buf, rollout)})
+                  **run_rollout(env, cfg, pool, pool_t, next_settings(), mpc_policy, buf, rollout, task)})
             rollout += 1
 
     emit({"phase": "final_train", **train(model, latents, opt, buf, cfg, dev, tb, step, max_steps=cfg.final_train_steps)})

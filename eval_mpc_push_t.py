@@ -146,7 +146,7 @@ def main():
                           **render_kw)
     u = env.unwrapped
     dev = u.device
-    model, z_mean, files = load_model(args.checkpoint, dev)
+    model, z_mean, files, _ = load_model(args.checkpoint, dev)
     print(f"model: {len(files)} checkpoint(s) {'(ensemble, mean prediction)' if len(files) > 1 else ''}", flush=True)
 
     # ---------------------------------------------------------------- 1. probe
@@ -166,7 +166,7 @@ def main():
                          duration=(cfg.min_duration, cfg.max_duration), lateral=0.03,
                          middle=(-0.15, -0.05), near_middle=0.08, line_width=task.line_width)
     stats = run_rollout(probe_env, replace(cfg, pushes_per_rollout=n_probe), pool, pool_t, np.arange(n),
-                        lambda c, i, g: probe(c, 1)[:, 0], buf, 0)
+                        lambda c, i, g, *_: probe(c, 1)[:, 0], buf, 0)
     if n_vid:
         probe_env.close()
     if args.probes_only:  # e.g. to re-render the probe video; probes are seeded, so they repeat exactly

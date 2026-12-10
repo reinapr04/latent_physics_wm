@@ -14,6 +14,9 @@ Sizes are FEATxHIDDENxLAYERS: point feature width, MLP head hidden width, head l
         --encoders cross_attn --pos-embeds none fourier --lr-schedule cosine --max-steps 40000 --patience 1000000000
     python scripts/compare_encoders.py --task push_t --dataset runs/push_t0/dataset.pt --out runs/push_t_readout \\
         --encoders cross_attn --readouts simple block block2 --lr-schedule cosine --max-steps 40000 --patience 1000000000
+
+For the block / ball ablation suite (encoders, representations, image models, data scaling, ...)
+see scripts/ablate.py.
 """
 
 import argparse
@@ -40,7 +43,8 @@ def rotation_error_deg(model, latents, t, idx):
     out = []
     for i in range(0, len(idx), T.EVAL_CHUNK):
         b = idx[i:i + T.EVAL_CHUNK]
-        R, _ = model(t["pts_in"][b], t["act_feat"][b], latents(t["setting"][b]))
+        R, _ = model(T.batch_inputs(model, t, b), t["act_feat"][b], latents(t["setting"][b]), act_world=t["action"][b],
+                     aux=T.aux_inputs(model, t, b))
         cos = ((R.transpose(-1, -2) @ t["R_gt"][b]).diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2
         out.append(torch.rad2deg(torch.acos(cos.clamp(-1, 1))))
     model.train()
@@ -57,7 +61,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="runs/dynamics1/dataset.pt")
     ap.add_argument("--out", default="runs/arch_tests_long")
-    ap.add_argument("--task", default="push_block", choices=T.TASKS, help="sets the action (force) normalization")
+    ap.add_argument("--task", default="push_block", choices=T.TASK_NAMES, help="sets the action (force) normalization")
     ap.add_argument("--encoders", nargs="+", default=["pointnet", "cross_attn", "transformer"])
     ap.add_argument("--sizes", nargs="+", default=["128x256x3"], help="FEATxHIDDENxLAYERS, e.g. 256x512x3")
     ap.add_argument("--pos-embeds", nargs="+", default=["none"], choices=["none", "fourier"],
@@ -101,7 +105,8 @@ def main():
                      lr_schedule=args.lr_schedule)
         kwargs = dict(latent_dim=c.latent_dim, encoder=enc, feat_dim=feat, hidden=hidden, layers=layers,
                       action_scale=action_scale, pos_embed=pe, readout=readout, readout_layers=readout_layers,
-                      tf_layers=args.tf_layers or None, dropout=dp, ffn_mult=args.ffn_mult)
+                      tf_layers=args.tf_layers or None, dropout=dp, ffn_mult=args.ffn_mult,
+                      rotation=T.get_task(args.task).rotation)
         model = DynamicsModel(**kwargs).to(dev)
         n_params = sum(p.numel() for p in model.parameters())
         lat = LatentTable(n_settings, c.latent_dim).to(dev)
