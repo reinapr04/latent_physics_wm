@@ -61,11 +61,23 @@ Videos:
 `demos/push_t_mpc/`: 5-model `bicross_transformer` ensemble, 32 unseen physics settings, up to
 20 pushes; success = the T covers the goal pose.
 
-| latent | success (≥ 0.95 coverage) | success (≥ 0.90 coverage) | pushes to success | predicted pose error |
-|---|---|---|---|---|
-| mean (no adaptation) | 22% | 25% | 9.3 | 2.7 cm |
-| fitted, 4 probes | 44% | **47%** | 5.4 | 0.73 cm |
-| fitted, 16 probes | **47%** | **47%** | **4.4** | **0.55 cm** |
+Start coverage 0.19 on average. Success = coverage of the goal T ≥ 0.95 (≥ 0.90 in parentheses);
+pushes to success are averaged over successful episodes; pose / coverage prediction error = the
+planner's error predicting the T's pose (cm) / its coverage after each push.
+
+| latent | success | final coverage | best coverage | pushes to success | unreachable pushes | pose error (cm) | coverage prediction error |
+|---|---|---|---|---|---|---|---|
+| mean (no adaptation) | 22% (25%) | 0.68 | 0.82 | 9.3 | 2% | 2.68 | 0.18 |
+| fitted, 4 probes | 44% (47%) | **0.82** | 0.82 | 5.4 | 1% | 0.73 | 0.04 |
+| fitted, 16 probes | **47% (47%)** | **0.82** | **0.83** | **4.4** | 1% | **0.55** | **0.03** |
+
+Data: [`runs/push_t_ensemble/mpc_eval_push_t_run1.log`](runs/push_t_ensemble/mpc_eval_push_t_run1.log)
+(parsed into [`mpc_eval_push_t_run1.json`](runs/push_t_ensemble/mpc_eval_push_t_run1.json), with the
+coverage after every push). A rerun with seeded probe pushes
+([`mpc_eval_push_t_run2.log`](runs/push_t_ensemble/mpc_eval_push_t_run2.log),
+[`mpc_eval_push_t.json`](runs/push_t_ensemble/mpc_eval_push_t.json)) gave 34% / 41% / 38% success
+and final coverage 0.75 / 0.81 / 0.79: with 32 environments a success rate varies by about ±8
+points between runs, while coverage and pose error barely change.
 
 ![Push-T scene](demos/push_t_mpc/push_t_scene.png)
 

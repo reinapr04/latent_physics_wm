@@ -1,0 +1,81 @@
+model: 5 checkpoint(s) (ensemble, mean prediction)
+probing: 16 pushes in each of 32 new environments ...
+kept 464 probe transitions (contact rate 0.89, unreachable 0.09); envs with no kept probe keep the mean latent
+    mean push 1: mean coverage 0.45, success 0%
+    mean push 2: mean coverage 0.57, success 3%
+    mean push 3: mean coverage 0.63, success 9%
+    mean push 4: mean coverage 0.63, success 9%
+    mean push 5: mean coverage 0.65, success 12%
+    mean push 6: mean coverage 0.68, success 16%
+    mean push 7: mean coverage 0.63, success 16%
+    mean push 8: mean coverage 0.66, success 19%
+    mean push 9: mean coverage 0.66, success 19%
+    mean push 10: mean coverage 0.65, success 19%
+    mean push 11: mean coverage 0.66, success 25%
+    mean push 12: mean coverage 0.73, success 25%
+    mean push 13: mean coverage 0.69, success 25%
+    mean push 14: mean coverage 0.70, success 28%
+    mean push 15: mean coverage 0.72, success 28%
+    mean push 16: mean coverage 0.72, success 31%
+    mean push 17: mean coverage 0.76, success 31%
+    mean push 18: mean coverage 0.74, success 31%
+    mean push 19: mean coverage 0.75, success 34%
+    mean push 20: mean coverage 0.75, success 34%
+  mean: 804 s, success 34%
+    fitted push 1: mean coverage 0.53, success 0%
+    fitted push 2: mean coverage 0.66, success 3%
+    fitted push 3: mean coverage 0.71, success 9%
+    fitted push 4: mean coverage 0.74, success 19%
+    fitted push 5: mean coverage 0.76, success 25%
+    fitted push 6: mean coverage 0.76, success 28%
+    fitted push 7: mean coverage 0.76, success 31%
+    fitted push 8: mean coverage 0.79, success 31%
+    fitted push 9: mean coverage 0.79, success 31%
+    fitted push 10: mean coverage 0.80, success 38%
+    fitted push 11: mean coverage 0.80, success 38%
+    fitted push 12: mean coverage 0.81, success 38%
+    fitted push 13: mean coverage 0.81, success 38%
+    fitted push 14: mean coverage 0.81, success 38%
+    fitted push 15: mean coverage 0.78, success 38%
+    fitted push 16: mean coverage 0.79, success 38%
+    fitted push 17: mean coverage 0.80, success 38%
+    fitted push 18: mean coverage 0.80, success 38%
+    fitted push 19: mean coverage 0.81, success 38%
+    fitted push 20: mean coverage 0.81, success 41%
+  fitted: 842 s, success 41%
+    fitted_N push 1: mean coverage 0.55, success 0%
+    fitted_N push 2: mean coverage 0.67, success 6%
+    fitted_N push 3: mean coverage 0.73, success 9%
+    fitted_N push 4: mean coverage 0.77, success 16%
+    fitted_N push 5: mean coverage 0.77, success 22%
+    fitted_N push 6: mean coverage 0.80, success 25%
+    fitted_N push 7: mean coverage 0.80, success 34%
+    fitted_N push 8: mean coverage 0.80, success 34%
+    fitted_N push 9: mean coverage 0.80, success 34%
+    fitted_N push 10: mean coverage 0.80, success 38%
+    fitted_N push 11: mean coverage 0.79, success 38%
+    fitted_N push 12: mean coverage 0.81, success 38%
+    fitted_N push 13: mean coverage 0.79, success 38%
+    fitted_N push 14: mean coverage 0.79, success 38%
+    fitted_N push 15: mean coverage 0.80, success 38%
+    fitted_N push 16: mean coverage 0.79, success 38%
+    fitted_N push 17: mean coverage 0.79, success 38%
+    fitted_N push 18: mean coverage 0.77, success 38%
+    fitted_N push 19: mean coverage 0.80, success 38%
+    fitted_N push 20: mean coverage 0.79, success 38%
+  fitted_N: 788 s, success 38%
+
+32 envs, start coverage 0.19 (mean), up to 20 pushes
+latent      succ.95  succ.90  final cov  best cov  pushes  unreach  pose err cm  cov err
+mean            34%      34%       0.75      0.83     8.9       3%         2.34     0.16
+fitted          41%      41%       0.81      0.81     6.4       0%         0.79     0.04
+fitted_N        38%      38%       0.79      0.81     5.2       0%         0.55     0.04
+
+mean coverage after each push:
+mean       0.19 0.45 0.57 0.63 0.63 0.65 0.68 0.63 0.66 0.66 0.65 0.66 0.73 0.69 0.70 0.72 0.72 0.76 0.74 0.75 0.75
+fitted     0.19 0.53 0.66 0.71 0.74 0.76 0.76 0.76 0.79 0.79 0.80 0.80 0.81 0.81 0.81 0.78 0.79 0.80 0.80 0.81 0.81
+fitted_N   0.19 0.55 0.67 0.73 0.77 0.77 0.80 0.80 0.80 0.80 0.80 0.79 0.81 0.79 0.79 0.80 0.79 0.79 0.77 0.80 0.79
+
+videos: runs/push_t_ensemble/mpc_push_t_mean.mp4, runs/push_t_ensemble/mpc_push_t_fitted.mp4, runs/push_t_ensemble/mpc_push_t_fitted_N.mp4
+
+saved runs/push_t_ensemble/mpc_eval_push_t.json  (53.3 min)
